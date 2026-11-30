@@ -1,7 +1,7 @@
 import glob
 import gzip
 
-#import fiona 
+#import fiona
 import numpy as np
 
 import rasterio
@@ -11,7 +11,7 @@ from rasterio.warp import calculate_default_transform, reproject, Resampling
 from rasterio.enums import Resampling as enumsResampling
 
 
-def align_raster(raster_1, raster_2, method='nearest', nodata='raster2', compression='DEFLATE'):
+def align_raster(raster_1, raster_2, method='nearest', compression='DEFLATE'):
     raster_1_meta = raster_1.meta
     raster_2_meta = raster_2.meta
 
@@ -24,16 +24,12 @@ def align_raster(raster_1, raster_2, method='nearest', nodata='raster2', compres
         'dtype': raster_2_meta['dtype']
     })
     destination = np.full((raster_1_meta['height'], raster_1_meta['width']), raster_2_meta['nodata'])
-    if nodata == 'raster2':
-        nodata = raster_2_meta['nodata']
-    else:
-        nodata = raster_1_meta['nodata']
     reproject(
         source=raster_2.data,
         destination=destination,
         src_transform=raster_2_meta['transform'],
         src_crs=raster_2_meta['crs'],
-        src_nodata=nodata,
+        src_nodata=raster_2_meta['nodata'],
         dst_transform=raster_1_meta['transform'],
         dst_crs=raster_1_meta['crs'],
         resampling=Resampling[method])
@@ -50,98 +46,98 @@ def align_raster(raster_1, raster_2, method='nearest', nodata='raster2', compres
 #         dest.write_band(1, arr_filled)
 
 
-#def mask_raster(raster_path, mask_layer, output_file, nodata=0, compression='NONE',
-    #             all_touched=False):
-    # if isinstance(mask_layer, str):
-    #     with fiona.open(mask_layer, "r") as shapefile:
-    #         shapes = [feature["geometry"] for feature in shapefile]
-    #         crs = 'EPSG:4326'
-    # else:
-    #     shapes = [mask_layer.dissolve().geometry.loc[0]]
-    #     crs = mask_layer.crs
+# def mask_raster(raster_path, mask_layer, output_file, nodata=0, compression='NONE',
+#                 all_touched=False):
+#     if isinstance(mask_layer, str):
+#         with fiona.open(mask_layer, "r") as shapefile:
+#             shapes = [feature["geometry"] for feature in shapefile]
+#             crs = 'EPSG:4326'
+#     else:
+#         shapes = [mask_layer.dissolve().geometry.loc[0]]
+#         crs = mask_layer.crs
+#
+#     if '.gz' in raster_path:
+#         with gzip.open(raster_path) as gzip_infile:
+#             with rasterio.open(gzip_infile) as src:
+#                 out_image, out_transform = rasterio.mask.mask(src, shapes, crop=True, nodata=nodata,
+#                                                               all_touched=all_touched)
+#                 out_meta = src.meta
+#     else:
+#         with rasterio.open(raster_path) as src:
+#             out_image, out_transform = rasterio.mask.mask(src, shapes, crop=True, nodata=nodata,
+#                                                           all_touched=all_touched)
+#             out_meta = src.meta
+#
+#     out_meta.update({"driver": "GTiff",
+#                      "height": out_image.shape[1],
+#                      "width": out_image.shape[2],
+#                      "transform": out_transform,
+#                      'compress': compression,
+#                      'nodata': nodata,
+#                      "crs": crs})
+#
+#     with rasterio.open(output_file, "w", **out_meta) as dest:
+#         dest.write(out_image)
 
-    # if '.gz' in raster_path:
-    #     with gzip.open(raster_path) as gzip_infile:
-    #         with rasterio.open(gzip_infile) as src:
-    #             out_image, out_transform = rasterio.mask.mask(src, shapes, crop=True, nodata=nodata,
-    #                                                           all_touched=all_touched)
-    #             out_meta = src.meta
-    # else:
-    #     with rasterio.open(raster_path) as src:
-    #         out_image, out_transform = rasterio.mask.mask(src, shapes, crop=True, nodata=nodata,
-    #                                                       all_touched=all_touched)
-    #         out_meta = src.meta
 
-    # out_meta.update({"driver": "GTiff",
-    #                  "height": out_image.shape[1],
-    #                  "width": out_image.shape[2],
-    #                  "transform": out_transform,
-    #                  'compress': compression,
-    #                  'nodata': nodata,
-    #                  "crs": crs})
-
-    # with rasterio.open(output_file, "w", **out_meta) as dest:
-    #     dest.write(out_image)
-
-
-# def reproject_raster(raster_path, dst_crs,
-#                      cell_width=None, cell_height=None, method='nearest',
-#                      compression='DEFLATE'):
-#     """
-#     Resamples and/or reproject a raster layer.
-#     """
-#     with rasterio.open(raster_path) as src:
-#         # Calculates the new transform, widht and height of
-#         # the reprojected layer
-#         transform, width, height = calculate_default_transform(
-#             src.crs, dst_crs,
-#             src.width,
-#             src.height,
-#             *src.bounds)
-#         # If a destination cell width and height was provided, then it
-#         # calculates the new boundaries, with, heigh and transform
-#         # depending on the new cell size.
-#         if cell_width and cell_height:
-#             bounds = rasterio.transform.array_bounds(height, width, transform)
-#             width = int(width * (transform[0] / cell_width))
-#             height = int(height * (abs(transform[4]) / cell_height))
-#             transform = rasterio.transform.from_origin(bounds[0], bounds[3],
-#                                                        cell_width, cell_height)
-#         # Updates the metadata
-#         out_meta = src.meta.copy()
-#         out_meta.update({
-#             'crs': dst_crs,
-#             'transform': transform,
-#             'width': width,
-#             'height': height,
-#             'compress': compression
-#         })
-#         # The layer is then reprojected/resampled
-#         # if output_file:
-#         #     # if an output file path was provided, then the layer is saved
-#         #     with rasterio.open(output_file, 'w', **out_meta) as dst:
-#         #         for i in range(1, src.count + 1):
-#         #             reproject(
-#         #                 source=rasterio.band(src, i),
-#         #                 destination=rasterio.band(dst, i),
-#         #                 src_transform=src.transform,
-#         #                 src_crs=src.crs,
-#         #                 dst_transform=transform,
-#         #                 dst_crs=dst_crs,
-#         #                 resampling=Resampling[method])
-#         # else:
-#             # If not outputfile is provided, then a numpy array and the
-#             # metadata if returned
-#         destination = np.full((height, width), src.nodata)
-#         reproject(
-#             source=rasterio.band(src, 1),
-#             destination=destination,
-#             src_transform=src.transform,
-#             src_crs=src.crs,
-#             dst_transform=transform,
-#             dst_crs=dst_crs,
-#             resampling=Resampling[method])
-#         return destination, out_meta
+def reproject_raster(raster_path, dst_crs,
+                     cell_width=None, cell_height=None, method='nearest',
+                     compression='DEFLATE'):
+    """
+    Resamples and/or reproject a raster layer.
+    """
+    with rasterio.open(raster_path) as src:
+        # Calculates the new transform, widht and height of 
+        # the reprojected layer
+        transform, width, height = calculate_default_transform(
+            src.crs, dst_crs,
+            src.width,
+            src.height,
+            *src.bounds)
+        # If a destination cell width and height was provided, then it 
+        # calculates the new boundaries, with, heigh and transform 
+        # depending on the new cell size.
+        if cell_width and cell_height:
+            bounds = rasterio.transform.array_bounds(height, width, transform)
+            width = int(width * (transform[0] / cell_width))
+            height = int(height * (abs(transform[4]) / cell_height))
+            transform = rasterio.transform.from_origin(bounds[0], bounds[3],
+                                                       cell_width, cell_height)
+        # Updates the metadata
+        out_meta = src.meta.copy()
+        out_meta.update({
+            'crs': dst_crs,
+            'transform': transform,
+            'width': width,
+            'height': height,
+            'compress': compression
+        })
+        # The layer is then reprojected/resampled
+        # if output_file:
+        #     # if an output file path was provided, then the layer is saved
+        #     with rasterio.open(output_file, 'w', **out_meta) as dst:
+        #         for i in range(1, src.count + 1):
+        #             reproject(
+        #                 source=rasterio.band(src, i),
+        #                 destination=rasterio.band(dst, i),
+        #                 src_transform=src.transform,
+        #                 src_crs=src.crs,
+        #                 dst_transform=transform,
+        #                 dst_crs=dst_crs,
+        #                 resampling=Resampling[method])
+        # else:
+            # If not outputfile is provided, then a numpy array and the 
+            # metadata if returned
+        destination = np.full((height, width), src.nodata)
+        reproject(
+            source=rasterio.band(src, 1),
+            destination=destination,
+            src_transform=src.transform,
+            src_crs=src.crs,
+            dst_transform=transform,
+            dst_crs=dst_crs,
+            resampling=Resampling[method])
+        return destination, out_meta
 
 
 def sample_raster(path, gdf):

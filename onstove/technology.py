@@ -6,7 +6,6 @@ import pandas as pd
 import geopandas as gpd
 from typing import Optional, Callable
 from math import exp
-import re
 
 from onstove._layer_utils import raster_setter, vector_setter
 from onstove._utils import Processes
@@ -23,7 +22,7 @@ class Technology:
         Name of the technology to model.
     carbon_intensity: float, optional
         The CO2 equivalent emissions in kg/GJ of burned fuel. If this attribute is used, then none of the
-        gas-specific intensities will be used (e.g. ch4_intensity).
+        gas-specific intensities will be used (e.g. ch4_intensity).<f
     co2_intensity: float, default 0
         The CO2 emissions in kg/GJ of burned fuel.
     ch4_intensity: float, default 0
@@ -88,8 +87,11 @@ class Technology:
                  is_base: bool = False,
                  transport_cost: float = 0,
                  is_clean: bool = False,
+                 in_target: bool = True,
                  current_share_urban: float = 0,
                  current_share_rural: float = 0,
+                 future_share_urban: float = 0,
+                 future_share_rural: float = 0,
                  epsilon: float = 0.71):
 
         self.name = name
@@ -115,8 +117,11 @@ class Technology:
         self.carbon = None
         self.total_time_yr = None
         self.is_clean = is_clean
+        self.in_target = in_target
         self.current_share_urban = current_share_urban
         self.current_share_rural = current_share_rural
+        self.future_share_urban = future_share_urban
+        self.future_share_rural = future_share_rural
         self.energy = 0
         self.epsilon = epsilon
         for paf in ['paf_alri', 'paf_copd', 'paf_ihd', 'paf_lc', 'paf_stroke']:
@@ -126,7 +131,6 @@ class Technology:
         self.benefits = None
         self.net_benefits = None
         self.gdf = gpd.GeoDataFrame()
-        self.categories = []
 
     def __setitem__(self, idx, value):
         self.__dict__[idx] = value
@@ -327,8 +331,10 @@ class Technology:
         self.required_energy(model)
         if self.carbon_intensity is None:
             self.get_carbon_intensity(model)
-        self.carbon = pd.Series([(self.energy * self.carbon_intensity) / 1000] * model.gdf.shape[0],
-                                index=model.gdf.index)
+
+        calculated_carbon = (self.energy * self.carbon_intensity) / 1000
+
+        self.carbon = pd.Series(calculated_carbon, index=model.gdf.index, dtype='float32')
 
     def carbon_emissions(self, model: 'onstove.OnStove'):
         """Calculates the reduced emissions and the costs avoided by reducing these emissions. Function does not return
@@ -419,11 +425,10 @@ class Technology:
         diseases = ['alri', 'copd', 'ihd', 'lc', 'stroke']
 
         for disease in diseases:
-            rate = model.specs[f'{parameter}_{disease}']
-
             paf = f'paf_{disease.lower()}'
             mor[disease] = pd.Series(0, index=model.gdf.index)
-            mor[disease] = model.gdf['Calibrated_pop'] * (model.base_fuel[paf] - self[paf]) * (rate / 100000)
+            mor[disease] = (model.gdf['Calibrated_pop'] * (model.base_fuel[paf] - self[paf]) *
+                            (model.gdf[f'{parameter}_{disease}'] / 100000))
 
         cl_diseases = {'alri': {1: 0.7, 2: 0.1, 3: 0.07, 4: 0.07, 5: 0.06},
                        'copd': {1: 0.3, 2: 0.2, 3: 0.17, 4: 0.17, 5: 0.16},
@@ -558,6 +563,40 @@ class Technology:
                                   x in model.base_fuel.om_cost])
         self.discounted_om_costs = pd.Series(discounted_om, index=model.gdf.index)
 
+    def _retained_share(self, model: 'onstove.OnStove') -> pd.Series:
+        """Share of a settlement to leave out of an infrastructure cost, because it is already served.
+
+        A cylinder or a unit of generating capacity is only needed by the households that move onto the
+        stove, so the subclasses that carry such a cost scale it down by the share already on it. Whether
+        that scaling is right depends on which form :meth:`OnStove._switching_share` takes, since the
+        extracts apply it on top. Against the all-stove base fuel it divides by everyone not already on the
+        stove, which cancels this scaling back out and leaves the cost falling on the switchers alone.
+        Against the displaceable base fuel it does not divide, so scaling here as well would leave out the
+        households already served a second time and understate the cost.
+
+        Parameters
+        ----------
+        model: OnStove model
+            Instance of the OnStove model containing the main data of the study case. See
+            :class:`onstove.OnStove`.
+
+        Returns
+        -------
+        Series over the settlements holding the share to leave out, which is the base year adoption of this
+        stove where the reference carries it and nothing where it does not.
+
+        See also
+        --------
+        OnStove._switching_share
+        OnStove.set_base_fuel
+        """
+        current = model._tech_series(getattr(self, 'pop_sqkm', None), model.gdf.index, default=0.0)
+        pool_only = getattr(model, 'base_fuel_pool_only', None)
+        if pool_only is None:
+            return current
+        pool_only = pd.Series(pool_only, index=model.gdf.index).fillna(False)
+        return current.where(~pool_only, 0.0)
+
     def discounted_inv(self, model: 'onstove.OnStove', relative: bool = True):
         """
         Calls discount_factor function and calculates discounted investment cost. Uses proj_life and tech_life to
@@ -667,7 +706,7 @@ class Technology:
         self.time_value = self.total_time_saved * model.gdf["value_of_time"] / (
                 1 + model.specs["discount_rate"]) ** (proj_life)
 
-    def total_costs(self, w_salvage=1):
+    def total_costs(self):
         """ Calculates total costs (fuel, investment, operation and maintenance as well as salvage costs). Function does
         not return anything but saves the total costs in the `costs` attribute of the OnStove model object.
 
@@ -682,78 +721,10 @@ class Technology:
         discount_fuel_cost, discounted_om, salvage, discounted_inv
         """
         self.costs = (self.discounted_fuel_cost + self.discounted_investments +
-                      self.discounted_om_costs - w_salvage * self.discounted_salvage_cost)
-        
-    def affordability_categories(self, model: 'onstove.OnStove', categories: list = ['<5%', '5-15%', '15%+']):
-        """Assigns the affordability categories for each stove. The affordability categories are based on the
-        income estimation and user defined affordability thresholds. According to ESMAP [1], affordable cooking
-        solutions are those where the levelized cost of cooking solutions (stove and fuel) is less than 5%
-        of household income. Calculated with income data if available, otherwise with absolute wealth estimate.
-
-        References
-        ----------
-
-        [1] “Bhatia, Mikul; Angelou, Niki. 2015. Beyond Connections: Energy Access Redefined. ESMAP Technical Report;008/15. 
-        © World Bank. http://hdl.handle.net/10986/24368 License: CC BY 3.0 IGO.”
-        
-        Parameters
-        ----------
-        model: OnStove model
-            Instance of the OnStove model containing the main data of the study case. See
-            :class:`onstove.OnStove`.
-        categories: list, default ['<5%', '5-15%', '15%+']
-            List defining the affordability categories. If more categories want to be added, or different thresholds, please follow the
-            notation used. First threshold with a < sign preceding, intermediate thresholds with a - sign in between the end values
-            for that threshold, and last threshold with a + sign.
-            Example: '['<5%', '5-15%', '15-25%', '25%+']'        
-
-        See also
-        --------
-        onstove.OnStove.income_estimation
-        """
-        self.categories = categories
-        
-        try:
-            if model.income_data:
-                model.gdf['cost_income_ratio_{}'.format(self.name)] = model.gdf['costs_{}'.format(self.name)] / model.gdf['income']
-            else:
-                model.gdf['cost_income_ratio_{}'.format(self.name)] = model.gdf['costs_{}'.format(self.name)] / model.gdf['absolute_wealth']
-            
-            model.gdf['cost_income_ratio_{}'.format(self.name)] = model.gdf['cost_income_ratio_{}'.format(self.name)].clip(lower=0)
-        
-            bins = [0.0]
-            for cat in self.categories:
-                if '<' in cat:
-                    upper = float(cat.strip('<%')) / 100
-                    bins.append(upper)
-                elif '+' in cat:
-                    bins.append(1.0)
-                else:
-                    parts = re.findall(r'\d+', cat)
-                    upper = float(parts[1]) / 100
-                    bins.append(upper)
-                
-                bins = sorted(set(bins))
-
-            model.gdf['affordability_category_{}'.format(self.name)] = pd.cut(model.gdf['cost_income_ratio_{}'.format(self.name)], bins=bins, labels=self.categories, right=False)
-            model.gdf['affordability_category_{}'.format(self.name)] = model.gdf['affordability_category_{}'.format(self.name)].cat.add_categories(['Not available'])
-            model.gdf.loc[model.gdf['cost_income_ratio_{}'.format(self.name)] > 1, 'affordability_category_{}'.format(self.name)] = self.categories[-1]
-            model.gdf.loc[model.gdf['cost_income_ratio_{}'.format(self.name)] < 0, 'affordability_category_{}'.format(self.name)] = self.categories[0]
-
-
-        except KeyError:
-            raise KeyError(f"The affordability categories could not be assigned for {self.name}.")
-                    
-        affordability_target = float(self.categories[0].strip('<%')) / 100
-        if model.income_data:
-            model.gdf['affordability_support_required_{}'.format(self.name)] = model.gdf['costs_{}'.format(self.name)] / affordability_target - model.gdf['income']
-        else:
-            model.gdf['affordability_support_required_{}'.format(self.name)] = model.gdf['costs_{}'.format(self.name)] / affordability_target - model.gdf['absolute_wealth']
-        model.gdf['affordability_support_required_{}'.format(self.name)] = model.gdf['affordability_support_required_{}'.format(self.name)].clip(lower=0)
-
+                      self.discounted_om_costs - self.discounted_salvage_cost)
 
     def net_benefit(self, model: 'onstove.OnStove', w_health: int = 1, w_spillovers: int = 1,
-                    w_environment: int = 1, w_time: int = 1, w_costs: int = 1, w_salvage = 1):
+                    w_environment: int = 1, w_time: int = 1, w_costs: int = 1):
         """This method combines all costs and benefits as specified by the user using the weights parameters. Function
         does not return anything but saves the total benefits in the `benefits` attribute of the OnStove object and the
         net-benefits in the `net-benefits` attribute of the OnStove net-benefits object.
@@ -784,19 +755,16 @@ class Technology:
          time_saved
          carbon_emissions
         """
-        self.total_costs(w_salvage=w_salvage)
+        self.total_costs()
         self.benefits = w_health * (self.distributed_morbidity + self.distributed_mortality) + \
                         w_spillovers * (self.distributed_spillovers_morb + self.distributed_spillovers_mort) + \
                         w_environment * self.decreased_carbon_costs + w_time * self.time_value
         self.net_benefits = self.benefits - w_costs * self.costs
-        model.gdf["relative_costs_{}".format(self.name)] = self.costs
-        base_costs = model.base_fuel.discounted_fuel_cost + model.base_fuel.discounted_investments + model.base_fuel.om_cost
-        model.gdf["costs_{}".format(self.name)] = self.costs + base_costs
+        model.gdf["costs_{}".format(self.name)] = self.costs
         model.gdf["benefits_{}".format(self.name)] = self.benefits
         model.gdf["net_benefit_{}".format(self.name)] = self.benefits - w_costs * self.costs
         self.factor = pd.Series(np.ones(model.gdf.shape[0]), index=model.gdf.index)
         self.households = model.gdf['Households']
-
 
 class LPG(Technology):
     """LPG technology class used to model LPG stoves.
@@ -892,7 +860,7 @@ class LPG(Technology):
         super().__init__(name, carbon_intensity, co2_intensity, ch4_intensity,
                          n2o_intensity, co_intensity, bc_intensity, oc_intensity,
                          energy_content, tech_life, inv_cost, fuel_cost, time_of_cooking,
-                         om_cost, efficiency, pm25, is_clean=True)
+                         om_cost, efficiency, pm25, is_clean=True, in_target=True)
         self.travel_time = travel_time
         self.truck_capacity = truck_capacity
         self.diesel_cost = diesel_cost
@@ -1041,7 +1009,7 @@ class LPG(Technology):
         bc_fraction = 0.55  # BC fraction of pm2.5
         oc_fraction = 0.70  # OC fraction of BC
         pm_diesel = 1.52  # g/kg_diesel
-        diesel_ef = {'co2': 3.169, 'co': 7.40, 'n2o': 0.056,
+        diesel_ef = {'co2': 3169, 'co': 7.40, 'n2o': 0.056,
                      'bc': bc_fraction * pm_diesel, 'oc': oc_fraction * bc_fraction * pm_diesel}  # g/kg_Diesel
         kg_yr = self.energy / self.energy_content  # LPG use (kg/yr). Energy required (MJ/yr)/LPG energy content (MJ/kg)
         diesel_consumption = self.travel_time * (14 / 1000) * diesel_density  # kg of diesel per trip
@@ -1133,10 +1101,10 @@ class LPG(Technology):
         super().discounted_inv(model, relative=relative)
         self.infrastructure_cost(model)
         if relative:
-            self.discounted_investments += (self.discounted_infra_cost * (1 - self.pop_sqkm))
+            self.discounted_investments += (self.discounted_infra_cost * (1 - self._retained_share(model)))
 
     def net_benefit(self, model: 'onstove.OnStove', w_health: int = 1, w_spillovers: int = 1,
-                    w_environment: int = 1, w_time: int = 1, w_costs: int = 1, w_salvage = 1):
+                    w_environment: int = 1, w_time: int = 1, w_costs: int = 1):
         """This method expands :meth:`Technology.net_benefit` by taking into account access to roads (proximity).
 
         Parameters
@@ -1161,12 +1129,12 @@ class LPG(Technology):
         --------
         net_benefit
         """
-        super().net_benefit(model, w_health, w_spillovers, w_environment, w_time, w_costs, w_salvage)
+        super().net_benefit(model, w_health, w_spillovers, w_environment, w_time, w_costs)
         if isinstance(self.roads, VectorLayer):
             dist_roads = self.roads.proximity(base_layer=model.base_layer, create_raster=False)
             dist_roads.data = dist_roads.data > self.distance_limit
             limit = model.raster_to_dataframe(dist_roads, method='read')
-            model.gdf.loc[limit == 1, "benefits_{}".format(self.name)] = -999999
+            model.gdf.loc[limit == 1, "net_benefit_{}".format(self.name)] = np.nan
 
 
 class Biomass(Technology):
@@ -1318,7 +1286,7 @@ class Biomass(Technology):
                          n2o_intensity, co_intensity, bc_intensity, oc_intensity,
                          energy_content, tech_life,
                          inv_cost, fuel_cost, time_of_cooking,
-                         om_cost, efficiency, pm25, is_clean=False)
+                         om_cost, efficiency, pm25, is_clean=False, in_target=True)
 
         self.forest_condition = forest_condition
         self.travel_time = travel_time
@@ -1407,8 +1375,13 @@ class Biomass(Technology):
         .. [1] R. Bailis, R. Drigo, A. Ghilardi, O. Masera, The carbon footprint of traditional woodfuels,
            Nature Clim Change. 5 (2015) 266–272. https://doi.org/10.1038/nclimate2491.
         """
+
         intensity = self['co2_intensity']
-        self['co2_intensity'] *= model.specs['fnrb']
+        fnrb = pd.Series(
+            np.where(model.gdf['IsUrban'] > 20, model.specs['fnrb_urban'], model.specs['fnrb_rural']),
+            index=model.gdf.index
+        )
+        self['co2_intensity'] = intensity * fnrb
         super().get_carbon_intensity(model)
         self['co2_intensity'] = intensity
 
@@ -1453,6 +1426,7 @@ class Biomass(Technology):
         if self.draft_type.lower().replace('_', ' ') in ['forced', 'forced draft']:
             self.solar_panel_investment(model)
         super().discounted_inv(model, relative=relative)
+
 
 class Charcoal(Technology):
     """Charcoal technology class used to model traditional and improved stoves.
@@ -1518,33 +1492,8 @@ class Charcoal(Technology):
                          n2o_intensity, co_intensity, bc_intensity, oc_intensity,
                          energy_content, tech_life,
                          inv_cost, fuel_cost, time_of_cooking,
-                         om_cost, efficiency, pm25, is_clean=False)
+                         om_cost, efficiency, pm25, is_clean=False, in_target=True)
 
-    def get_carbon_intensity(self, model: 'onstove.OnStove'):
-        """This method expands :meth:`Technology.get_carbon_intensity`.
-
-        It excludes the CO2 emissions from the share of firewood that is sustainably harvested (i.e. it does not affect
-        other emissions such as CH4) by using the fraction of Non-Renewable Biomass (fNRB).
-
-        Parameters
-        ----------
-        model: OnStove model
-            Instance of the OnStove model containing the main data of the study case. See
-            :class:`onstove.OnStove`.
-
-        Notes
-        -----
-        For more information about fNRB see [1]_.
-
-        References
-        ----------
-        .. [1] R. Bailis, R. Drigo, A. Ghilardi, O. Masera, The carbon footprint of traditional woodfuels,
-           Nature Clim Change. 5 (2015) 266–272. https://doi.org/10.1038/nclimate2491.
-        """
-        intensity = self['co2_intensity']
-        self['co2_intensity'] *= model.specs['fnrb']
-        super().get_carbon_intensity(model)
-        self['co2_intensity'] = intensity
 
     def production_emissions(self, model: 'onstove.OnStove'):
         """Calculates the emissions caused by the production of Charcoal. The function uses emission factors in regards
@@ -1570,7 +1519,7 @@ class Charcoal(Technology):
         The total charcoal production emissions that can be associated with each household measured in
         kg of CO2-eq per year.
         """
-        emission_factors = {'co2': 1626, 'co': 255, 'ch4': 39.6, 'bc': 0.02, 'oc': 0.74}  # g/kg_Charcoal
+        emission_factors = {'co2': 1626*model.specs['fnrb_rural'], 'co': 255, 'ch4': 39.6, 'bc': 0.02, 'oc': 0.74}  # g/kg_Charcoal
         # Charcoal produced (kg/yr). Energy required (MJ/yr)/Charcoal energy content (MJ/kg)
         kg_yr = self.energy / self.energy_content
         hh_emissions = sum([ef * model.gwp[pollutant] * kg_yr for pollutant, ef in
@@ -1656,7 +1605,7 @@ class Electricity(Technology):
         super().__init__(name, carbon_intensity, None, None, None,
                          None, None, None, energy_content, tech_life,
                          inv_cost, fuel_cost, time_of_cooking,
-                         om_cost, efficiency, pm25, is_clean=True)
+                         om_cost, efficiency, pm25, is_clean=True, in_target=True)
         # Carbon intensity of fossil fuel plants in kg/GWh
         self.generation = {}
         self.capacities = {}
@@ -1726,7 +1675,7 @@ class Electricity(Technology):
         else:
             salvage = self.grid_salvage(model, True)
 
-        self.capacity = self.energy * add_capacity / (3.6 * self.time_of_cooking * 365)
+        self.capacity = self.energy * add_capacity / (3.6 * self.time_of_cooking * 365) * 0.5
         self.capacity_cost = self.capacity * (self.grid_capacity_cost - salvage)
 
     def get_carbon_intensity(self, model: 'onstove.OnStove'):
@@ -1818,10 +1767,11 @@ class Electricity(Technology):
         """
         super().discounted_inv(model, relative=relative)
         if relative:
-            self.discounted_investments += (self.connection_cost + self.capacity_cost * (1 - self.pop_sqkm))
+            self.discounted_investments += (self.connection_cost +
+                                            self.capacity_cost * (1 - self._retained_share(model)))
 
     def net_benefit(self, model: 'onstove.OnStove', w_health: int = 1, w_spillovers: int = 1,
-                    w_environment: int = 1, w_time: int = 1, w_costs: int = 1, w_salvage = 1):
+                    w_environment: int = 1, w_time: int = 1, w_costs: int = 1):
         """This method expands :meth:`Technology.net_benefit` by taking into account electricity availability
         in the calculations.
 
@@ -1847,7 +1797,7 @@ class Electricity(Technology):
         --------
         net_benefit
         """
-        super().net_benefit(model, w_health, w_spillovers, w_environment, w_time, w_costs, w_salvage)
+        super().net_benefit(model, w_health, w_spillovers, w_environment, w_time, w_costs)
         model.gdf.loc[model.gdf['Current_elec'] == 0, "net_benefit_{}".format(self.name)] = np.nan
         self.net_benefits.loc[model.gdf['Current_elec'] == 0] = np.nan
         factor = model.gdf['Elec_pop_calib'] / model.gdf['Calibrated_pop']
@@ -1855,23 +1805,6 @@ class Electricity(Technology):
         self.factor = factor
         self.households = model.gdf['Households'] * factor
 
-    def affordability_categories(self, model: 'onstove.OnStove', categories: list = ['<5%', '5-15%', '15%+']):
-        """This method expands :meth:`Technology.affordability_categories` by constraining the availability of electricity.
-        Parameters
-        ----------
-        model: OnStove model
-            Instance of the OnStove model containing the main data of the study case. See :class:`onstove.OnStove`.
-        categories: list, default ['<5%', '5-15%', '15%+']
-            List of affordability categories. If more categories want to be added, or different thresholds, please folloow the
-            notation used. First threshold with a < sign preceding, intermediate thresholds with a - sign in between the end values
-            for that threshold, and last threshold with a + sign.
-            Example: ['<5%', '5-15%', '15-25%', '25%+'] 
-        
-        """
-        super().affordability_categories(model, categories = categories)
-        model.gdf.loc[model.gdf['Current_elec'] == 0, 'affordability_category_{}'.format(self.name)] = 'Not available'
-        model.gdf.loc[model.gdf['affordability_category_{}'.format(self.name)] == 'Not available', 'affordability_support_required_{}'.format(self.name)] = np.nan
-        model.gdf.loc[model.gdf['affordability_category_{}'.format(self.name)] == 'Not available', 'cost_income_ratio_{}'.format(self.name)] = np.nan
 
 class MiniGrids(Electricity):
     """Mini-grids technology class used to model electrical stoves powered by mini-grids.
@@ -2066,7 +1999,7 @@ class MiniGrids(Electricity):
         self.discounted_investments += self.connection_cost
 
     def net_benefit(self, model: 'onstove.OnStove', w_health: int = 1, w_spillovers: int = 1,
-                    w_environment: int = 1, w_time: int = 1, w_costs: int = 1, w_salvage = 1):
+                    w_environment: int = 1, w_time: int = 1, w_costs: int = 1):
 
         """This method modifies :meth:`Electricity.net_benefit` for the mini-grid class
 
@@ -2092,7 +2025,7 @@ class MiniGrids(Electricity):
         --------
         net_benefit
         """
-        super(Electricity, self).net_benefit(model, w_health, w_spillovers, w_environment, w_time, w_costs, w_salvage)
+        super(Electricity, self).net_benefit(model, w_health, w_spillovers, w_environment, w_time, w_costs)
         self.calculate_potential(model)
         self.households = self.gdf['supported_hh']
         model.gdf.loc[self.households == 0, "net_benefit_{}".format(self.name)] = np.nan
@@ -2188,7 +2121,7 @@ class Biogas(Technology):
                          n2o_intensity, co_intensity, bc_intensity, oc_intensity,
                          energy_content, tech_life,
                          inv_cost, fuel_cost, time_of_cooking,
-                         om_cost, efficiency, pm25, is_clean=True)
+                         om_cost, efficiency, pm25, is_clean=True, in_target=True)
 
         self.digester_eff = digester_eff
         self.friction_path = friction_path
@@ -2299,13 +2232,10 @@ class Biogas(Technology):
                                       fill_nodata_method='interpolate')
             model.gdf.loc[model.gdf["Temperature"] < 10, "available_biogas"] = 0
 
-        # Urban restriction        
-        model.gdf.loc[(model.gdf["IsUrban"] > 20), "available_biogas"] = 0
-
         # Water availability restriction
         if self.water is not None:
             if isinstance(self.water, str):
-                self.water = VectorLayer('Biogas', 'Water scarcity', self.water, bbox=model.mask_layer.data)
+                self.water = RasterLayer('Biogas', 'Water', self.water)
             model.raster_to_dataframe(self.water, name="Water",
                                       fill_nodata_method='interpolate', method='read')
             model.gdf.loc[model.gdf["Water"] == 0, "available_biogas"] = 0
@@ -2368,7 +2298,7 @@ class Biogas(Technology):
         self.total_time_yr += (self.manure_feed_time * 365)
 
     def net_benefit(self, model: 'onstove.OnStove', w_health: int = 1, w_spillovers: int = 1,
-                    w_environment: int = 1, w_time: int = 1, w_costs: int = 1, w_salvage = 1):
+                    w_environment: int = 1, w_time: int = 1, w_costs: int = 1):
         """This method expands :meth:`Technology.net_benefit` by taking into account biogas availability
         in the calculations.
 
@@ -2394,7 +2324,7 @@ class Biogas(Technology):
         --------
         net_benefit
         """
-        super().net_benefit(model, w_health, w_spillovers, w_environment, w_time, w_costs, w_salvage)
+        super().net_benefit(model, w_health, w_spillovers, w_environment, w_time, w_costs)
         required_energy_hh = self.required_energy_hh(model)
         model.gdf.loc[(model.gdf['biogas_energy'] < required_energy_hh), "benefits_{}".format(self.name)] = np.nan
         model.gdf.loc[(model.gdf['biogas_energy'] < required_energy_hh), "net_benefit_{}".format(self.name)] = np.nan
@@ -2410,22 +2340,3 @@ class Biogas(Technology):
         del model.gdf["Goats"]
         del model.gdf["Pigs"]
         del model.gdf["Poultry"]
-
-    def affordability_categories(self, model: 'onstove.OnStove', categories: list = ['<5%', '5-15%', '15%+']):
-        """This method expands :meth:`Technology.affordability_categories` by constraining the availability of biogas.
-        Parameters
-        ----------
-        model: OnStove model
-            Instance of the OnStove model containing the main data of the study case. See :class:`onstove.OnStove`.
-        categories: list, default ['<5%', '5-15%', '15%+']
-            List of affordability categories. If more categories want to be added, or different thresholds, please folloow the
-            notation used. First threshold with a < sign preceding, intermediate thresholds with a - sign in between the end values
-            for that threshold, and last threshold with a + sign.
-            Example: ['<5%', '5-15%', '15-25%', '25%+'] 
-        
-        """
-        super().affordability_categories(model, categories = categories)
-        model.gdf.loc[model.gdf['net_benefit_{}'.format(self.name)].isna(), 'affordability_category_{}'.format(self.name)] = 'Not available'
-        model.gdf.loc[model.gdf['affordability_category_{}'.format(self.name)] == 'Not available', 'affordability_support_required_{}'.format(self.name)] = np.nan
-        model.gdf.loc[model.gdf['affordability_category_{}'.format(self.name)] == 'Not available', 'cost_income_ratio_{}'.format(self.name)] = np.nan
-

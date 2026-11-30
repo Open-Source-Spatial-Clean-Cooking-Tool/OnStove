@@ -3,11 +3,8 @@
 [![Documentation Status](https://readthedocs.org/projects/onstove-documentation/badge/?version=latest)](https://onstove-documentation.readthedocs.io/en/latest/?badge=latest) 
 [![Tests](https://github.com/Open-Source-Spatial-Clean-Cooking-Tool/OnStove/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Open-Source-Spatial-Clean-Cooking-Tool/OnStove/actions?query=workflow%3Atests)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![codecov](https://codecov.io/gh/Open-Source-Spatial-Clean-Cooking-Tool/OnStove/graph/badge.svg?token=OTRT9AQNE1)](https://codecov.io/gh/Open-Source-Spatial-Clean-Cooking-Tool/OnStove)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.7185176.svg)](https://doi.org/10.5281/zenodo.7185176)
-[![Conda Version](https://img.shields.io/conda/vn/conda-forge/onstove.svg)](https://anaconda.org/conda-forge/onstove)
 
-This repository contains the general code for the geospatial cost-benefit clean cooking tool, OnStove. OnStove calculates the net-benefits of different stove options in a given geography and compares all stoves to one another with regards to their net-benefit.
+This repository includes the OnStove application to Ethiopia between SEforALL and RVO. OnStove calculates the net-benefits of different stove options in a given geography and compares all stoves to one another with regards to their net-benefit.
 
 ## Introduction 
 OnStove is developed by the division of Energy Systems at KTH together with partners. The tool is a geospatial, raster-based tool determining the net-benefit of different cooking solutions selected by the user for raster grid cell of a given study area. The tool takes into account four benefits of adopting clean cooking: reduced morbidity, mortality, emissions and time saved, as well as three costs: capital, fuel as well as operation and maintenance (O&M) costs. In each grid cell of the study area the stove with the highest net-benefit is chosen.
@@ -19,21 +16,8 @@ First, you need to install a python distribution using
 [Anaconda](https://www.anaconda.com/) or 
 [Miniconda](https://docs.conda.io/en/latest/miniconda.html#) (recomended).
 
-### Installing with `conda`
-The easiest way of installing and using `OnStove` is through `conda`. After installing a distribution of `conda`, 
-Open an `Anaconda Prompt` and run:
-```
-> conda create -n onstove -c conda-forge onstove
-```
-Now you will have a new conda environment called `onstove` with `OnStove` installed on it. To use it open an `Anaconda Prompt`
-in the root folder of your analysis and activate the environment with:
-```
-> conda activate onstove
-```
-
-### Downloading the source code and installing the environment (for advanced users)
-If you rather download the development version of `OnStove` and install the development environment, open an `Anaconda Prompt`
-and download the source code with:
+### Installing 
+Open an `Anaconda Prompt` and download the source code with:
 ```
 > conda install git
 > git clone https://github.com/Open-Source-Spatial-Clean-Cooking-Tool/OnStove.git

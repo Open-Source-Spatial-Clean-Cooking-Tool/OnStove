@@ -6,26 +6,30 @@ from warnings import warn
 
 import dill
 import matplotlib
+import math
+from scipy import sparse as sp
 import csv
-from matplotlib.ticker import FuncFormatter
 from pyproj import CRS
 import pandas as pd
 import numpy as np
 import geopandas as gpd
 import rasterio
 import matplotlib.pyplot as plt
+import matplotlib.colors as mc
 import psycopg2
 import scipy.spatial
 from copy import copy
 from csv import DictReader
 from time import time
 from matplotlib import cm
-from matplotlib.colors import BoundaryNorm, to_rgb, LinearSegmentedColormap, to_hex
+from matplotlib.colors import to_rgb
 from matplotlib.offsetbox import (TextArea, AnnotationBbox, VPacker, HPacker)
 from rasterio import features
 from rasterio.fill import fillnodata
 from rasterio.warp import transform_bounds
 from scipy.interpolate import griddata
+from scipy.optimize import linprog
+
 from plotnine import (
     ggplot,
     element_text,
@@ -53,15 +57,11 @@ from plotnine import (
 from plotnine.stats.stat_boxplot import weighted_percentile
 
 from onstove.layer import VectorLayer, RasterLayer
+from ._share_lp import solve_share_lp, ShareLPResult
 from onstove.technology import Technology, LPG, Biomass, Electricity, Biogas, Charcoal, MiniGrids
 from onstove.raster import sample_raster
 from onstove._utils import Processes, deep_update
 from onstove._layer_utils import raster_setter
-import scipy.stats as stats
-from scipy.interpolate import PchipInterpolator
-from mpl_toolkits.axes_grid1.inset_locator import inset_axes
-from matplotlib.colors import ListedColormap
-import copy
 
 
 def timeit(func):
@@ -111,7 +111,7 @@ class DataProcessor:
     """
 
     def __init__(self, project_crs: Optional[Union['pyproj.CRS', int]] = 3395,
-                 cell_size: tuple[float, float] = (1000.0, 1000.0), output_directory: str = '.'):
+                 cell_size: tuple[float] = (1000,1000), output_directory: str = '.'):
         """
         Initializes the class and sets an empty layers dictionaries.
         """
@@ -130,10 +130,7 @@ class DataProcessor:
 
         self.layers = {}
         self.project_crs = project_crs
-        try:
-            self.cell_size = (float(cell_size[0]), float(cell_size[1]))
-        except Exception: # allow a single scalar to mean square cells
-            self.cell_size = (float(cell_size), float(cell_size))        
+        self.cell_size = cell_size
         self.output_directory = output_directory
         self.mask_layer = None
         self.conn = None
@@ -1161,6 +1158,9 @@ class OnStove(DataProcessor):
         self.cols = None
         self.techs = {}
         self.base_fuel = None
+        self.base_fuel_pool_only = None
+        self.base_fuel_pool = []
+        self.base_fuel_weights = None
         self.i = {}
         self.energy_per_meal = 3.64  # MJ
         self.gwp = {'co2': 1, 'ch4': 25, 'n2o': 298, 'co': 2, 'bc': 900, 'oc': -46}
@@ -1168,7 +1168,6 @@ class OnStove(DataProcessor):
         self.clean_cooking_access_r = None
         self.electrified_weight = None
         self.tech_separator = 'and'
-        self.income_data = False
 
         self.specs = {'startyear': 2020, 'endyear': 2020,
                       'endyeartarget': 1.0, 'mealsperday': 3.0, 'infraweight': 1.0,
@@ -1226,18 +1225,16 @@ class OnStove(DataProcessor):
             'discountrate': 'discount_rate',
             'healthspilloversparameter': 'health_spillovers_parameter',
             'wcosts': 'w_costs',
-            'wsalvage': 'w_salvage',
             'wenvironment': 'w_environment',
             'whealth': 'w_health',
             'wspillovers': 'w_spillovers',
             'wtime': 'w_time',
-            'wsalvage': 'w_salvage',
             'countryname': 'country_name',
             'countrycode': 'country_code',
             'populationstartyear': 'population_start_year',
             'populationendyear': 'population_end_year',
             'urbanstart': 'urban_start',
-            'urbanend': 'urban_start',
+            'urbanend': 'urban_end',
             'elecrate': 'elec_rate',
             'ruralelecrate': 'rural_elec_rate',
             'urbanelecrate': 'urban_elec_rate',
@@ -1258,16 +1255,15 @@ class OnStove(DataProcessor):
             'coiihd': 'coi_ihd',
             'coilc': 'coi_lc',
             'coistroke': 'coi_stroke',
-            'fnrb': 'fnrb',
+            'fnrbrural': 'fnrb_rural',
+            'fnrburban': 'fnrb_urban',
             'vsl': 'vsl',
             'costofcarbonemissions': 'cost_of_carbon_emissions',
-            'minimumwage': 'minimum_wage',
-            'gdppc': 'gdp_pc',
-            'gini': 'gini'}
+            'minimumwage': 'minimum_wage'}
 
         self.specs = {self._replace_dict.get(k, k): v for k, v in self.specs.copy().items()}
 
-    def _techshare_sumtoone(self):
+    def _techshare_sumtoone(self, share_type):
         """
         Checks if the sum of shares in the technology dictionary is 1.0. 
         If it is not, it will adjust the shares to make the sum 1.0.
@@ -1279,35 +1275,39 @@ class OnStove(DataProcessor):
         If the sum of technology shares in rural and / or urban areas is not equal to 1, then 
         the function prints a message to the user and the adjusted technology shares.
         """
-        sharesumrural = sum(item['current_share_rural'] for item in self.techs.values())
+
+        rural_attr = f"{share_type}_share_rural"
+        urban_attr = f"{share_type}_share_urban"
+
+        sharesumrural = sum(getattr(item, rural_attr, 0) for item in self.techs.values())
 
         if sharesumrural != 1:
             for item in self.techs.values():
-                item.current_share_rural = item.current_share_rural/sharesumrural
+                setattr(item, rural_attr, getattr(item, rural_attr, 0) / sharesumrural)
             print("")
             print("The sum of rural technology shares you provided in the tech specs does not equal 1.0.\n"
                   "The shares have been adjusted to make the sum 1.0 as follows.\n"
                   "If you are not satisfied then please adjust the shares to your liking manually in the tech specs file:")
             for name,tech in self.techs.items():
-                if tech.current_share_rural > 0:
-                    print('     ','-',name,f"{tech.current_share_rural*100:,.3f}", "%")
+                if getattr(tech, rural_attr) > 0:
+                    print('     ', '-', name, f"{getattr(tech, rural_attr) * 100:,.3f}", "%")
             print("")
 
-        sharesumurban = sum(item['current_share_urban'] for item in self.techs.values())
+        sharesumurban = sum(getattr(item, urban_attr, 0) for item in self.techs.values())
 
         if sharesumurban != 1:
             for item in self.techs.values():
-                item.current_share_urban = item.current_share_urban/sharesumurban
+                setattr(item, urban_attr, getattr(item, urban_attr, 0) / sharesumurban)
             print("")
             print("The sum of urban technology shares you provided in the tech specs does not equal 1.0.\n"
                   "The shares have been adjusted to make the sum 1.0 as follows.\n"
                   "If you are not satisfied then please adjust the shares to your liking manually in the tech specs file:")
-            for name,tech in self.techs.items():
-                if tech.current_share_urban > 0:
-                    print('     ','-',name,f"{tech.current_share_urban*100:,.3f}", "%")
+            for name, tech in self.techs.items():
+                if getattr(tech, urban_attr) > 0:
+                    print('     ', '-', name, f"{getattr(tech, urban_attr) * 100:,.3f}", "%")
             print("")
 
-    def _ecooking_adjustment(self):
+    def _ecooking_adjustment(self, share_type):
         """
         Checks whether the share of the population cooking with electricity
         is higher than the electrification rate in either rural and/or urban areas. If it is higher in rural 
@@ -1322,48 +1322,72 @@ class OnStove(DataProcessor):
         If the share of the population cooking with electricity is higher than the electrification rate
         in either rural or urban areas, then the function prints a message to user and the adjusted technology shares
         """
+
+        rural_attr = f"{share_type}_share_rural"
+        urban_attr = f"{share_type}_share_urban"
+
         urban = self.gdf['IsUrban'] > 20
         rural_access = self.gdf.loc[~urban, 'Elec_pop_calib'].sum() / self.gdf.loc[~urban, 'Calibrated_pop'].sum()
-        if rural_access < self.techs["Electricity"].current_share_rural:
-            rural_difference = self.techs["Electricity"].current_share_rural - rural_access
-            self.techs["Electricity"].current_share_rural = rural_access
-            ruralsum_dirtyfuels = 0
+
+        if rural_access < getattr(self.techs["Electricity"], rural_attr):
+            rural_difference = getattr(self.techs["Electricity"], rural_attr) - rural_access
+            setattr(self.techs["Electricity"], rural_attr, rural_access)
+
+            ruralsum_shares = 0
             for name, tech in self.techs.items():
-                if not tech.is_clean:
-                    ruralsum_dirtyfuels += tech.current_share_rural
+                if share_type == 'current' and not tech.is_clean:
+                    ruralsum_shares += getattr(tech, rural_attr)
+                elif share_type == 'future' and getattr(tech, rural_attr, 0) > 0:
+                    ruralsum_shares += getattr(tech, rural_attr)
+
             for name, tech in self.techs.items():
-                if not tech.is_clean:
-                    tech.current_share_rural += (tech.current_share_rural/ruralsum_dirtyfuels) * rural_difference
+                if share_type == 'current' and not tech.is_clean:
+                    new_share = (getattr(tech, rural_attr) / ruralsum_shares) * rural_difference
+                    setattr(tech, rural_attr, getattr(tech, rural_attr) + new_share)
+                elif share_type == 'future' and getattr(tech, rural_attr, 0) > 0:
+                    new_share = (getattr(tech, rural_attr) / ruralsum_shares) * rural_difference
+                    setattr(tech, rural_attr, getattr(tech, rural_attr) + new_share)
             
             print("The rural electrification rate you provided in the tech specs is less \
                 \nthan the share of the population cooking with electricity. \
                 \nThe share of the population cooking with electricity has been made equal to the rural electrification rate. \
                 \nThe remaining population share has been reallocated proportionally to dirty fuels.\
                 \nIf you are not satisfied then please adjust the rural electrification rate or tech shares accordingly in the specs.")
-            for name,tech in self.techs.items():
-                print(name,tech.current_share_rural)
+
+            for name, tech in self.techs.items():
+                print(name, getattr(tech, rural_attr))
 
         urban_access = self.gdf.loc[urban, 'Elec_pop_calib'].sum() / self.gdf.loc[urban, 'Calibrated_pop'].sum()
-        if urban_access < self.techs["Electricity"].current_share_urban:
-            urban_difference = self.techs["Electricity"].current_share_urban - urban_access
-            self.techs["Electricity"].current_share_urban = urban_access
-            urbansum_dirtyfuels = 0
+
+        if urban_access < getattr(self.techs["Electricity"], urban_attr):
+            urban_difference = getattr(self.techs["Electricity"], urban_attr) - urban_access
+            setattr(self.techs["Electricity"], urban_attr, urban_access)
+
+            urbansum_shares = 0
             for name, tech in self.techs.items():
-                if not tech.is_clean:
-                    urbansum_dirtyfuels += tech.current_share_urban
+                if share_type == 'current' and not tech.is_clean:
+                    urbansum_shares += getattr(tech, urban_attr)
+                elif share_type == 'future' and getattr(tech, urban_attr, 0) > 0:
+                    urbansum_shares += getattr(tech, urban_attr)
+
             for name, tech in self.techs.items():
-                if not tech.is_clean:
-                    tech.current_share_urban += (tech.current_share_urban/urbansum_dirtyfuels) * urban_difference
-        
+                if share_type == 'current' and not tech.is_clean:
+                    new_share = (getattr(tech, urban_attr) / urbansum_shares) * urban_difference
+                    setattr(tech, urban_attr, getattr(tech, urban_attr) + new_share)
+                elif share_type == 'future' and getattr(tech, urban_attr, 0) > 0:
+                    new_share = (getattr(tech, urban_attr) / urbansum_shares) * urban_difference
+                    setattr(tech, urban_attr, getattr(tech, urban_attr) + new_share)
+
             print("The urban electrification rate you provided in the tech specs is less \
                 \nthan the share of the population cooking with electricity. \
                 \nThe share of the population cooking with electricity has been made equal to the urban electrification rate. \
                 \nThe remaining population share has been reallocated proportionally to dirty fuels.\
                 \nIf you are not satisfied then please adjust the rural electrificaiton rate or tech shares accordingly in the specs.")
-            for name,tech in self.techs.items():
-                print(name,tech.current_share_urban)
 
-    def _biogas_adjustment(self):
+            for name, tech in self.techs.items():
+                print(name, getattr(tech, urban_attr))
+
+    def _biogas_adjustment(self, share_type):
         """
         Checks whether the share of the population cooking with biogas entered in the tech specs
         is higher than what OnStove predicts is feasible given biogas availability. If it is higher, then the share of the population cooking 
@@ -1377,26 +1401,38 @@ class OnStove(DataProcessor):
         If the share of the population cooking with biogas is higher than the feasible share predicted by
         OnStove, then the function prints a message to user and the adjusted technology shares    
         """
+
         biogas_calcshare = sum((self.techs["Biogas"].households * self.specs["rural_hh_size"]))/((1-self.specs["urban_start"]) * self.specs["population_start_year"])
-        
-        if self.techs["Biogas"].current_share_rural > biogas_calcshare:
-            difference = self.techs["Biogas"].current_share_rural - biogas_calcshare
-            self.techs["Biogas"].current_share_rural = biogas_calcshare
-            ruralsum_dirtyfuels = 0
+
+        rural_attr = f"{share_type}_share_rural"
+
+        if getattr(self.techs["Biogas"], rural_attr,0) > biogas_calcshare:
+            difference = getattr(self.techs["Biogas"], rural_attr,0) - biogas_calcshare
+            setattr(self.techs["Biogas"], rural_attr, biogas_calcshare)
+
+            ruralsum_shares = 0
             for name, tech in self.techs.items():
-                if not tech.is_clean:
-                    ruralsum_dirtyfuels += tech.current_share_rural
+                if share_type == 'current' and not tech.is_clean:
+                    ruralsum_shares += getattr(tech, rural_attr,0)
+                elif share_type == 'future' and getattr(tech, rural_attr,0) > 0:
+                    ruralsum_shares += getattr(tech, rural_attr,0)
+
             for name, tech in self.techs.items():
-                if not tech.is_clean:
-                    tech.current_share_rural += (tech.current_share_rural/ruralsum_dirtyfuels) * difference
-            
+                if share_type == 'current' and not tech.is_clean:
+                    new_share = (getattr(tech, rural_attr,0) / ruralsum_shares) * difference
+                    setattr(tech, rural_attr, getattr(tech, rural_attr,0) + new_share)
+                elif share_type == 'future' and getattr(tech, rural_attr, 0) > 0:
+                    new_share = (getattr(tech, rural_attr,0) / ruralsum_shares) * difference
+                    setattr(tech, rural_attr, getattr(tech, rural_attr,0) + new_share)
+
             print("The calculated share of the population that can cook with biogas based upon the biogas availability GIS data is smaller than \
                 \nthe share of the population cooking with biogas you entered. \
                 \nThe share of the population cooking with biogas has been made equal to the calculated share based upon biogas availability. \
                 \nThe remaining population share has been reallocated proportionally to dirty fuels.\
                 \nIf you are not satisfied then please adjust the GIS data or tech shares accordingly in the tech specs.")
+
             for name, tech in self.techs.items():
-                print(name, tech.current_share_rural)
+                print('     ', '-', name, f"{getattr(tech, rural_attr, 0) * 100:,.3f}", "%")
 
     def _pop_tech(self):
         """
@@ -1490,80 +1526,97 @@ class OnStove(DataProcessor):
             if (name != "Biogas") & (name != "Electricity"):
                 tech.pop_sqkm.loc[isurban] = remaining_urbpop * tech.current_share_urban / remaining_urbshare
             tech.pop_sqkm = tech.pop_sqkm / self.gdf["Calibrated_pop"]
+        
+    _BASE_YEAR_SHARE_SOURCES = ('auto', 'rasters', 'tech_specs')
 
-    def set_baseline_map(self, baseline_map: gpd.GeoDataFrame, column_map: dict[str, str]) -> dict:
-        """Sets the baseline fuel shares using a spatial overlay.
-    
+    @classmethod
+    def _check_base_year_shares(cls, source: str):
+        """Rejects an unusable ``base_year_shares`` value before any work is done on its behalf.
+
+        Called at the top of :meth:`run` and :meth:`set_base_fuel` as well as in
+        :meth:`_allocate_base_year_shares`, so that a misspelled value costs nothing rather than the whole
+        base year preamble, and is not silently accepted on the single base fuel branch that never reaches
+        the allocation.
+        """
+        if source not in cls._BASE_YEAR_SHARE_SOURCES:
+            raise ValueError(f"base_year_shares must be one of {cls._BASE_YEAR_SHARE_SOURCES}, "
+                             f"got {source!r}.")
+
+    def _allocate_base_year_shares(self, base_fuels: dict, source: str = 'auto') -> str:
+        """Decides where the base year stove shares come from and puts them in place.
+
+        Base year adoption per settlement lives in the ``pop_sqkm`` attribute of each technology. It is
+        either set by the caller before the run, from spatially explicit data such as survey derived
+        rasters, or derived from the ``current_share_urban`` and ``current_share_rural`` values of the
+        tech specs by :meth:`_techshare_allocation`. The two cannot be mixed: :meth:`_techshare_allocation`
+        rewrites ``pop_sqkm`` on every stove so that the shares still sum to one in every settlement.
+
         Parameters
         ----------
-        baseline_map : gpd.GeoDataFrame
-            A GeoDataFrame containing polygons with fuel share attributes.
-        column_map : dict
-            A mapping from column names in the baseline_map to technology names in the model.
-    
-        This function performs a spatial join between the baseline_map and the model's main GeoDataFrame (self.gdf).
-        It then extracts the fuel share information based on the provided column_map and assigns it to the corresponding
-        technologies in the model. For cells that don't intersect any polygon, it finds the nearest polygon.
-        """
-        # Checking crs and matching baseline_map to self.gdf crs
-        if baseline_map.crs != self.gdf.crs:
-            baseline_map = baseline_map.to_crs(self.gdf.crs)
-        
-        # Spatial join baseline_map to self.gdf
-        self.gdf = gpd.sjoin(self.gdf, baseline_map[list(column_map.keys()) + ['geometry']], 
-                            how='left', predicate='intersects')        
-        
-        # Find cells without matches (where index_right is NaN)
-        unmatched_mask = self.gdf['index_right'].isna()
-        n_unmatched = unmatched_mask.sum()
-        
-        if n_unmatched > 0:
-            print(f"Warning: {n_unmatched} cells did not intersect any baseline polygon. Finding nearest polygons...")
-            
-            # Get unmatched cells
-            unmatched_gdf = self.gdf.loc[unmatched_mask].copy()
-            
-            # For each unmatched cell, find nearest polygon
-            for idx in unmatched_gdf.index:
-                point = unmatched_gdf.loc[idx, 'geometry']
-                
-                # Calculate distances to all polygons
-                distances = baseline_map.geometry.distance(point)
-                nearest_idx = distances.idxmin()
-                
-                # Assign values from nearest polygon
-                for col in column_map.keys():
-                    self.gdf.loc[idx, col] = baseline_map.loc[nearest_idx, col]
-                
-                # Update index_right to indicate it was matched (using negative index to distinguish)
-                self.gdf.loc[idx, 'index_right'] = -(nearest_idx + 1)
-            
-            print(f"Successfully assigned baseline data to all {n_unmatched} unmatched cells using nearest neighbor.")
-        
-        # Create base_fuels dictionary
-        base_fuels = {}
-        for col, tech_name in column_map.items():
-            tech_share = pd.Series(self.gdf[col].values, index=self.gdf.index, dtype=float).fillna(0.0)
-            if tech_name in self.techs.keys():
-                self.techs[tech_name].pop_sqkm = tech_share
-            else:
-                raise KeyError(f"Technology {tech_name} not found in model technologies.")
-            base_fuels[tech_name] = self.techs[tech_name]
+        base_fuels: dict
+            The base year stoves, keyed by :attr:`Technology.name`.
+        source: str, default 'auto'
+            ``'rasters'`` to use the ``pop_sqkm`` values already set, ``'tech_specs'`` to derive them from
+            the tech specs, or ``'auto'`` to use the pre-set values when every stove has them and the tech
+            specs otherwise.
 
-        # Ensure all technologies in the model have a pop_sqkm Series.
-        # Technologies not present in the baseline_map get zeros.
-        for tech_name, tech in self.techs.items():
-            if tech_name not in base_fuels:
-                tech.pop_sqkm = pd.Series(0.0, index=self.gdf.index)
-        
-        return base_fuels        
-    
-    def set_base_fuel(
-            self,
-            techs: Optional[list] = None,
-            baseline_map: Optional[gpd.GeoDataFrame] = None,
-            column_map: Optional[dict[str, str]] = None,
-            ) -> None:
+        Returns
+        -------
+        The source actually used, either ``'rasters'`` or ``'tech_specs'``.
+
+        Raises
+        ------
+        ValueError
+            If ``source`` is not one of the three accepted values; if ``'rasters'`` is asked for and any
+            stove lacks ``pop_sqkm``; or if the tech specs are to be used and ``base_fuels`` does not hold
+            both ``'Biogas'`` and ``'Electricity'``, which :meth:`_techshare_allocation` requires.
+
+        See also
+        --------
+        set_base_fuel
+        _techshare_allocation
+        """
+        self._check_base_year_shares(source)
+
+        missing = sorted(name for name, tech in base_fuels.items()
+                         if getattr(tech, 'pop_sqkm', None) is None)
+
+        if source == 'rasters':
+            if missing:
+                raise ValueError(
+                    "base_year_shares='rasters' needs pop_sqkm set on every base year stove, but it is "
+                    "missing on: " + ", ".join(missing) + ". Set it before the run, or use "
+                    "base_year_shares='tech_specs' to derive the shares from the tech specs.")
+            used = 'rasters'
+        elif source == 'tech_specs':
+            used = 'tech_specs'
+        else:
+            used = 'tech_specs' if missing else 'rasters'
+            # A partial state is almost always a mistake, and filling in only the gaps would leave the
+            # shares not summing to one, so the tech specs take over for every stove rather than some.
+            if missing and len(missing) < len(base_fuels):
+                print(f'[{self.specs["country_name"]}] pop_sqkm is set on only '
+                      f'{len(base_fuels) - len(missing)} of {len(base_fuels)} base year stoves '
+                      f'({", ".join(missing)} missing), so the shares are taken from the tech specs for '
+                      f'every stove and the pre-set values are discarded.')
+
+        if used == 'tech_specs':
+            # _techshare_allocation indexes these two by name before anything else, so a model without
+            # them fails here with a readable message rather than with a KeyError deep inside it.
+            required = [name for name in ('Biogas', 'Electricity') if name not in base_fuels]
+            if required:
+                raise ValueError(
+                    "Deriving the base year shares from the tech specs needs " + " and ".join(required) +
+                    " among the base year stoves, because _techshare_allocation allocates to them first. "
+                    "Add them, or set pop_sqkm on every stove and use base_year_shares='rasters'.")
+            self._techshare_allocation(base_fuels)
+
+        print(f'[{self.specs["country_name"]}] Base year stove shares taken from '
+              + ('the tech specs' if used == 'tech_specs' else 'the pop_sqkm values already set'))
+        return used
+
+    def set_base_fuel(self, techs: list = None, displaceable_only: bool = True,
+                      displaceable: list = None, base_year_shares: str = 'auto'):
         """Defines the base fuel properties according to the technologies currently used in the study area.
 
         The user can either set `is_base = True` to a subclass of the technology class (e.g. biogas or LPG).
@@ -1574,6 +1627,45 @@ class OnStove(DataProcessor):
         Once the current share of each technology in the base year is determined, the current situation is determined
         in regard to costs, carbon emissions and health related emissions.
 
+        Every benefit and cost is measured against this composite, so it decides what a household is assumed to
+        have come from. Weighting it by every base year stove answers "how does this stove compare with the
+        settlement average", but the people who actually move are not drawn from the settlement average necessarily.
+
+        With ``displaceable_only`` the composite is built from the displaceable stoves alone and renormalised,
+        so the reference is what the people who move were really cooking with. Settlements with no displaceable
+        population fall back to the all-stove weighting, since nothing can switch there in any case.
+
+        :meth:`_retain_current_shares` floors each in-target stove at its base year share, so nobody is ever
+        moved off electricity, LPG, solar or biogas. A household can only have come from a stove the
+        optimization is able to empty.
+
+        Parameters
+        ----------
+        techs: list, optional
+            Technologies to consider as the base year mix. Defaults to all of :attr:`techs`.
+        displaceable_only: bool, default True
+            Whether to build the composite from the displaceable stoves alone. Pass ``False`` to weight it by
+            every base year stove, which is the behaviour of earlier versions.
+        displaceable: list, optional
+            Names of the stoves the optimization is able to empty. Defaults to the base year stoves carrying
+            ``in_target = False``. Stoves left out of the run entirely must be named here (or given
+            ``in_target = False``), otherwise they are treated as retained and pollute the reference.
+        base_year_shares: str, default 'auto'
+            Where the base year adoption of each stove comes from. ``'rasters'`` uses the ``pop_sqkm``
+            values already set on the technologies, ``'tech_specs'`` derives them from
+            ``current_share_urban`` and ``current_share_rural``, and ``'auto'`` uses the pre-set values
+            when every stove has them and the tech specs otherwise. See
+            :meth:`_allocate_base_year_shares`. It has no effect when there is exactly one base year
+            stove, because that case needs no allocation and returns before the shares are read.
+
+        Notes
+        -----
+        :meth:`_switching_share` is paired with this choice and reads
+        :attr:`base_fuel_pool_only` to match it. The two have to move together: the all-stove composite
+        is diluted by each stove's own base year share and needs dividing back out, while the displaceable
+        composite is not and does not. Applying one without the other double counts or under counts the
+        benefit of every switch.
+
         See also
         --------
         Technology.discounted_inv
@@ -1582,24 +1674,20 @@ class OnStove(DataProcessor):
         Biogas.required_energy_hh
         Technology.health_parameters
         Technology.discount_fuel_cost
+        _switching_share
         """
-        if baseline_map is not None:
-            if column_map is None:
-                raise ValueError("If baseline_map is provided, column_map must also be provided.")
-            base_fuels = self.set_baseline_map(baseline_map=baseline_map, column_map=column_map)
-        
-        else:
-            
-            if techs is None:
-                techs = list(self.techs.values())
-            base_fuels = {}
-            for tech in techs:
-                share = tech.current_share_rural + tech.current_share_urban
-                if (share >= 0) or tech.is_base:
-                    tech.is_base = True
-                    base_fuels[tech.name] = tech
-        # Ignore
+        self._check_base_year_shares(base_year_shares)
+        if techs is None:
+            techs = list(self.techs.values())
+        base_fuels = {}
+        for tech in techs:
+            share = tech.current_share_rural + tech.current_share_urban
+            if (share >= 0) or tech.is_base:
+                tech.is_base = True
+                base_fuels[tech.name] = tech
         if len(base_fuels) == 1:
+            # basefuel composite is the same as the only stove included
+            self.base_fuel_pool_only = pd.Series(False, index=self.gdf.index)
             self.base_fuel = copy(list(base_fuels.values())[0])
             self.base_fuel.carb(self)
             self.base_fuel.total_time(self)
@@ -1612,46 +1700,63 @@ class OnStove(DataProcessor):
                                                 index=self.gdf.index)
             self.base_fuel.om_cost = pd.Series([self.base_fuel.om_cost] * self.gdf.shape[0],
                                                index=self.gdf.index)
-        # Ignore ends
-
         else:
-            
-            if baseline_map is not None:
-                # Call the new function
-                base_fuel = Technology(name='Base fuel')
-                base_fuel.carbon = 0
-                base_fuel.total_time_yr = 0
-                # pass
-            
-            else:
-                base_fuel = Technology(name='Base fuel')
-                base_fuel.carbon = 0
-                base_fuel.total_time_yr = 0
+            if len(base_fuels) == 0:
+                base_fuels = self.techs
+            base_fuel = Technology(name='Base fuel')
+            base_fuel.carbon = 0
+            base_fuel.total_time_yr = 0
 
-                # base_tech_types = [type(tech) for tech in base_fuels.values()]
-
-                self._techshare_sumtoone()
-                self._ecooking_adjustment()
-                base_fuels["Biogas"].total_time(self)
-                required_energy_hh = base_fuels["Biogas"].required_energy_hh(self)
-                factor = self.gdf['biogas_energy'] / (required_energy_hh * self.gdf['Households'])
-                factor[factor > 1] = 1
-                base_fuels["Biogas"].factor = factor
-                base_fuels["Biogas"].households = self.gdf['Households'] * factor
-                self._biogas_adjustment()
-                self._pop_tech()
-                self._techshare_allocation(base_fuels)
+            self._techshare_sumtoone("current")
+            self._ecooking_adjustment("current")
+            base_fuels["Biogas"].total_time(self)
+            required_energy_hh = base_fuels["Biogas"].required_energy_hh(self)
+            factor = self.gdf['biogas_energy'] / (required_energy_hh * self.gdf['Households'])
+            factor[factor > 1] = 1
+            base_fuels["Biogas"].factor = factor
+            base_fuels["Biogas"].households = self.gdf['Households'] * factor
+            self._biogas_adjustment("current")
+            self._pop_tech()
+            self._allocate_base_year_shares(base_fuels, base_year_shares)
 
             self.get_clean_cooking_access(base_fuels=base_fuels)
 
-                
+            # What each stove contributes to the composite. The base year adoption unless the reference is
+            # narrowed to the displaceable stoves, in which case the retained ones drop out and the rest are
+            # renormalised over the pool that is actually able to empty.
+
+            # Dict of all stoves in with their pop_sqkm as lists
+            weights = {name: self._tech_series(getattr(tech, 'pop_sqkm', None), self.gdf.index, default=0.0)
+                       for name, tech in base_fuels.items()}
+
+
+            if displaceable is None:
+                pool = [name for name, tech in base_fuels.items() if not getattr(tech, 'in_target', True)]
+            else:
+                pool = [name for name in displaceable if name in base_fuels]
+            self.base_fuel_pool_only = pd.Series(False, index=self.gdf.index)
+
+            if displaceable_only and pool:
+                pool_share = sum(weights[name] for name in pool)
+                has_pool = pool_share > 0
+                no_switchers = pd.Series(0.0, index=self.gdf.index)
+                for name in list(weights):
+                    share = weights[name] if name in pool else no_switchers
+                    # Settlements with nothing to displace keep the all-stove weighting to keep out zero division
+                    weights[name] = share.divide(pool_share.where(has_pool, 1.0)).where(has_pool,
+                                                                                        weights[name])
+                self.base_fuel_pool_only = has_pool
+
+            # Kept so switching_matrix can attribute to the same mix the benefits were priced
+            # against
+            self.base_fuel_pool = pool if displaceable_only else []
+            self.base_fuel_weights = weights
 
             for name, tech in base_fuels.items():
+                weight = weights[name]
 
                 tech.carb(self)
                 if name != "Biogas":
-                    tech.total_time(self)
-                else:
                     tech.total_time(self)
                 tech.required_energy(self)
 
@@ -1659,22 +1764,22 @@ class OnStove(DataProcessor):
                     tech.transportation_cost(self)
 
                 tech.discounted_inv(self, relative=False)
-                base_fuel.tech_life += tech.tech_life * tech.pop_sqkm
-                base_fuel.discounted_investments += tech.discounted_investments * tech.pop_sqkm
+                base_fuel.tech_life += tech.tech_life * weight
+                base_fuel.discounted_investments += tech.discounted_investments * weight
 
                 tech.adjusted_pm25()
                 tech.health_parameters(self)
 
-                base_fuel.carbon += tech.carbon * tech.pop_sqkm
-                base_fuel.total_time_yr += (tech.total_time_yr * tech.pop_sqkm).fillna(0)
-                base_fuel.inv_cost += tech.inv_cost * tech.pop_sqkm
-                base_fuel.om_cost += tech.om_cost * tech.pop_sqkm
+                base_fuel.carbon += tech.carbon * weight
+                base_fuel.total_time_yr += (tech.total_time_yr * weight).fillna(0)
+                base_fuel.inv_cost += tech.inv_cost * weight
+                base_fuel.om_cost += tech.om_cost * weight
 
                 tech.discount_fuel_cost(self, relative=False)
-                base_fuel.discounted_fuel_cost += tech.discounted_fuel_cost * tech.pop_sqkm
+                base_fuel.discounted_fuel_cost += tech.discounted_fuel_cost * weight
 
                 for paf in ['paf_alri', 'paf_copd', 'paf_ihd', 'paf_lc', 'paf_stroke']:
-                    base_fuel[paf] += tech[paf] * tech.pop_sqkm
+                    base_fuel[paf] += tech[paf] * weight
             self.base_fuel = base_fuel
 
     def read_tech_data(self, path_to_config: str, delimiter=','):
@@ -1699,8 +1804,6 @@ class OnStove(DataProcessor):
                             techs[row['Fuel']] = LPG()
                         elif 'biomass' in row['Fuel'].lower():
                             techs[row['Fuel']] = Biomass()
-                        elif 'ethanol' in row['Fuel'].lower():
-                            techs[row['Fuel']] = LPG()
                         elif 'pellets' in row['Fuel'].lower():
                             techs[row['Fuel']] = Biomass()
                         elif 'charcoal' in row['Fuel'].lower():
@@ -1717,7 +1820,7 @@ class OnStove(DataProcessor):
                         techs[row['Fuel']][row['Param']] = int(row['Value'])
                     elif row['data_type'] == 'float':
                         techs[row['Fuel']][row['Param']] = float(row['Value'])
-                    elif row['data_type'] in ['string', 'str']:
+                    elif row['data_type'] == 'string':
                         techs[row['Fuel']][row['Param']] = str(row['Value'])
                     elif row['data_type'] == 'bool':
                         techs[row['Fuel']][row['Param']] = str(row['Value']).lower() in ['true', 't', 'yes', 'y', '1']
@@ -1771,7 +1874,6 @@ class OnStove(DataProcessor):
         current_elec
         final_elec
         """
-        # TODO: give the option for the user to use a custom distance layer
         if self._electrified_weight is None:
             if "Transformers_dist" in self.gdf.columns:
                 self.gdf["Elec_dist"] = self.gdf["Transformers_dist"]
@@ -1805,23 +1907,68 @@ class OnStove(DataProcessor):
         See also
         --------
         electrified_weight
+        final_elec
         read_scenario_data
         specs
         """
         elec_rate = self.specs["elec_rate"]
 
         self.gdf["Current_elec"] = 0
+
+        i = 1
+        elec_pop = 0
         total_pop = self.gdf["Calibrated_pop"].sum()
 
-        index = self.electrified_weight.sort_values(ascending=False).index
-        cum_pop = self.gdf.loc[index, "Calibrated_pop"].cumsum()
-        self.gdf.loc[cum_pop <= total_pop * elec_rate, "Current_elec"] = 1
-        self.gdf.loc[self.gdf['Current_elec'] == 1, "Calibrated_pop"].sum()
-        index_plus_one = index[sum(cum_pop <= total_pop * elec_rate)]
-        self.gdf.loc[self.gdf.iloc[[index_plus_one]].index, 'Current_elec'] = 1
-        self.gdf["Elec_pop_calib"] = 0.0
-        self.gdf.loc[self.gdf["Current_elec"]==1, "Elec_pop_calib"] = self.gdf.loc[self.gdf["Current_elec"]==1, "Calibrated_pop"]
-        
+        while elec_pop <= total_pop * elec_rate:
+            bool = (self.electrified_weight >= i)
+            elec_pop = self.gdf.loc[bool, "Calibrated_pop"].sum()
+
+            self.gdf.loc[bool, "Current_elec"] = 1
+            i = i - 0.01
+
+        self.i = i
+
+    def final_elec(self):
+        """Calibrates the electrified population within each cell.
+
+        This is a "fine-tuning" of the electrified population. It uses the ``Current_elec`` column of the :attr:`gdf`
+        GeoDataFrame (calculated using the :meth:`current_elec` method) and the ``Calibrated_pop`` column (calculated
+        using the :meth:`calibrate_current_pop` method) to get the population that is electrified within each
+        electrified settlement, according to the ``Elec_rate`` provided by the user (stored in :attr:`specs`).
+
+        See also
+        --------
+        electrified_weight
+        current_elec
+        read_scenario_data
+        specs
+        """
+        elec_rate = self.specs["elec_rate"]
+
+        self.gdf["Elec_pop_calib"] = self.gdf["Calibrated_pop"]
+
+        i = self.i + 0.01
+        total_pop = self.gdf["Calibrated_pop"].sum()
+        elec_pop = self.gdf.loc[self.gdf["Current_elec"] == 1, "Calibrated_pop"].sum()
+        diff = elec_pop - (total_pop * elec_rate)
+        factor = diff / self.gdf["Current_elec"].count()
+
+        while elec_pop > total_pop * elec_rate:
+
+            new_bool = (self.i <= self.electrified_weight) & (self.electrified_weight <= i)
+
+            self.gdf.loc[new_bool, "Elec_pop_calib"] -= factor
+            self.gdf.loc[self.gdf["Elec_pop_calib"] < 0, "Elec_pop_calib"] = 0
+            self.gdf.loc[self.gdf["Elec_pop_calib"] == 0, "Current_elec"] = 0
+            bool = self.gdf["Current_elec"] == 1
+
+            elec_pop = self.gdf.loc[bool, "Elec_pop_calib"].sum()
+
+            new_bool = bool & new_bool
+            if new_bool.sum() == 0:
+                i = i + 0.01
+
+        self.gdf.loc[self.gdf["Current_elec"] == 0, "Elec_pop_calib"] = 0
 
     def calibrate_current_pop(self):
         """Calibrates the spatial population in each cell according to the user defined population in the start year
@@ -2103,9 +2250,9 @@ class OnStove(DataProcessor):
         self.gdf['value_of_time'] = norm_layer * self.specs[
             'minimum_wage'] / 30 / 8  # convert $/months to $/h (8 working hours per day)
 
-    def run(self, technologies: Optional[Union[list, dict, str]] = 'all', restriction: bool = True, prioritize: bool = True,
-            affordability_categories: list = ['<5%', '5-15%', '15%+'], target: str = 'net_benefit', partial_access: bool = False,
-            tech_groups: Optional[dict[str, list[str]]] = None):
+    def run(self, technologies: Union[list[str], str] = 'all', tol: float = 0.001,  restriction: bool = True,
+            optimization: bool = False, solver: str = 'decomposition',
+            base_year_shares: str = 'auto'):
         """Runs the model using the defined ``technologies`` as options to cook with.
 
         It loops through the ``technologies`` and calculates all costs, benefit and the net-benefit of cooking with
@@ -2130,25 +2277,27 @@ class OnStove(DataProcessor):
         restriction: bool, default True
             Whether to have the restriction of only selecting technologies producing a positive benefit compared to the
             baseline. This avoids selecting stoves simply due to them being cheaper.
+        optimization: bool, default True
+            Whether the analysis will do a conditional optimization where net-benefits are maximized while reaching
+            shares given in `future_share_urban` and `future_share_rural` or just maximize the net-benefits.
+        solver: str, default 'decomposition'
+            Solver for the conditional optimization, passed to both :meth:`conditional_opt` calls. See that method
+            for the options; ``'highs-ipm'`` reproduces the earlier HiGHS-only behaviour.
+        base_year_shares: str, default 'auto'
+            Where the base year adoption of each stove comes from, forwarded to :meth:`set_base_fuel`.
+            ``'rasters'`` uses the ``pop_sqkm`` values already set on the technologies, ``'tech_specs'``
+            derives them from ``current_share_urban`` and ``current_share_rural``, and ``'auto'`` uses the
+            pre-set values when every stove has them and the tech specs otherwise.
 
-        affordability_categories: list, default ['<5%', '5-15%', '15%+']
-            List defining the affordability categories. If more categories want to be added, or different thresholds, please folloow the
-            notation used. First threshold with a < sign preceding, intermediate thresholds with a - sign in between the end values
-            for that threshold, and last threshold with a + sign.
-            Example: '['<5%', '5-15%', '15-25%', '25%+']'
-
-        target: str, default 'net_benefit'
-            Target to use for the assignment of stoves according to the user defined shares. Options are 'net_benefit' or
-            'cost_income_ratio'.
-
-        tech_groups: dict[str, list[str]], optional
-            Optional dictionary mapping group names to lists of technology names. If a share key is a group,
-            the share is treated as a single competitive pool among the group's technologies, assigned by
-            the selected target metric (idxmax/idxmin) without equal pre-splitting.
+            .. Note::
+               The base fuel is built once and then kept, so passing anything other than ``'auto'`` on a
+               model whose :attr:`base_fuel` is already set raises rather than being silently ignored. Set
+               ``base_fuel = None``, or reload the model, to run the other source.
 
         See also
         --------
         set_base_fuel
+        conditional_opt
         maximum_net_benefit
         extract_lives_saved
         extract_health_costs_saved
@@ -2160,42 +2309,37 @@ class OnStove(DataProcessor):
         extract_fuel_costs
         extract_om_costs
         extract_salvage
-        income_estimation
-        onstove.Technology.affordability_categories
         """
+        self._check_base_year_shares(base_year_shares)
         for row in self._replace_dict.values():
             if row not in self.specs:
                 raise ValueError("The socio-economic data has to include the " + row + " field. " + \
-				 "See the read_scenario_data method for more information.")
+                                 "See the read_scenario_data method for more information.")
         print(f'[{self.specs["country_name"]}] Calculating clean cooking access')
         # Based on wealth index, minimum wage and a lower an upper range for cost of opportunity
         print(f'[{self.specs["country_name"]}] Getting value of time')
         self.get_value_of_time()
+        # The base fuel is built once and kept, so an explicit source asked for here would otherwise be
+        # accepted and never acted on.
+        if base_year_shares != 'auto' and self.base_fuel is not None:
+            raise ValueError(
+                f"base_year_shares={base_year_shares!r} was given but the base fuel is already built, so "
+                "set_base_fuel will not run and the request would be ignored. Set <model>.base_fuel = "
+                "None, or reload the model, before running again.")
         if self.base_fuel is None:
             print(f'[{self.specs["country_name"]}] Calculating base fuel properties')
-
-            self.set_base_fuel(list(self.techs.values()))
-        if technologies == 'all':
+            self.set_base_fuel(list(self.techs.values()), base_year_shares=base_year_shares)
+        if (technologies == 'all') & (optimization == True):
+            techs = [tech for tech in self.techs.values() if (getattr(tech, "future_share_urban", 0) > 0
+                                                              and getattr(tech, "future_share_rural", 0) > 0)]
+        elif technologies == 'all':
             techs = [tech for tech in self.techs.values()]
         elif isinstance(technologies, list):
             techs = [self.techs[name] for name in technologies]
-        elif isinstance(technologies, dict):
-            techs = set()
-            for shares in technologies.values():
-                techs.update(shares.keys())
-            print(techs)
-            # Expand technology groups into individual technology names
-            if tech_groups is not None:
-                expanded_techs = set()
-                for tech_name in techs:
-                    if tech_name in tech_groups:
-                        # This is a group name, expand it to individual technologies
-                        expanded_techs.update(tech_groups[tech_name])
-                    else:
-                        # This is an individual technology name
-                        expanded_techs.add(tech_name)
-                techs = expanded_techs
-            techs = [self.techs[name] for name in techs]
+        else:
+            raise ValueError("technologies must be 'all' or a list of strings with the technology names to run.")
+
+        # Loop through each technology and calculate all benefits and costs
         for tech in techs:
             print(f'Calculating health benefits for {tech.name}...')
             if not tech.is_base:
@@ -2214,65 +2358,36 @@ class OnStove(DataProcessor):
             tech.salvage(self)
             print(f'Calculating net benefit for {tech.name}...\n')
             tech.net_benefit(self, self.specs['w_health'], self.specs['w_spillovers'],
-                             self.specs['w_environment'], self.specs['w_time'], self.specs['w_costs'],
-                             self.specs['w_salvage'])
-            if 'absolute_wealth' in self.gdf.columns or 'income' in self.gdf.columns:
-                tech.affordability_categories(self, categories=affordability_categories)
+                             self.specs['w_environment'], self.specs['w_time'], self.specs['w_costs'])
 
         print('Getting maximum net benefit technologies...')
-        if isinstance(technologies, list):
-            self.maximum_net_benefit(techs, restriction=restriction, partial_access = partial_access, target=target)
-        elif isinstance(technologies, dict):
-            self.stove_share_assignment(technologies, restriction=restriction, target=target, prioritize=prioritize, tech_groups=tech_groups)
-        if target == 'net_benefit':
-            column = 'max_benefit_tech'
-        elif target == 'cost_income_ratio':
-            column = 'most_affordable_tech'
+        if optimization:
+            self.conditional_opt(False, tol=tol, solver=solver)
+            self.conditional_opt(True, tol=tol, solver=solver)
+            self.prio()
+        else:
+            self.maximum_net_benefit(techs, restriction=restriction)
         print('Extracting indicators...')
         print('    - Lives saved')
-        self.extract_lives_saved(column=column)
+        self.extract_lives_saved()
         print('    - Health costs')
-        self.extract_health_costs_saved(column=column)
+        self.extract_health_costs_saved()
         print('    - Time saved')
-        self.extract_time_saved(column=column)
+        self.extract_time_saved()
         print('    - Opportunity cost')
-        self.extract_opportunity_cost(column=column)
+        self.extract_opportunity_cost()
         print('    - Avoided emissions')
-        self.extract_reduced_emissions(column=column)
+        self.extract_reduced_emissions()
         print('    - Avoided emissions costs')
-        self.extract_emissions_costs_saved(column=column)
+        self.extract_emissions_costs_saved()
         print('    - Investment costs')
-        self.extract_investment_costs(column=column)
+        self.extract_investment_costs()
         print('    - Fuel costs')
-        self.extract_fuel_costs(column=column)
+        self.extract_fuel_costs()
         print('    - OM costs')
-        self.extract_om_costs(column=column)
+        self.extract_om_costs()
         print('    - Salvage value')
-        self.extract_salvage(column=column)
-        
-        # Create affordability columns for the selected technology
-        if 'absolute_wealth' in self.gdf.columns or 'income' in self.gdf.columns:
-            print('    - Affordability for selected technologies')
-            # Initialize columns
-            self.gdf[f'affordability_category_{column}'] = None
-            self.gdf[f'affordability_support_required_{column}'] = np.nan
-            
-            # Populate from tech-specific columns based on selected tech
-            for tech_name in self.gdf[column].dropna().unique():
-                if tech_name == 'None':
-                    continue
-                mask = self.gdf[column] == tech_name
-                
-                # Copy affordability category if it exists
-                cat_col = f'affordability_category_{tech_name}'
-                if cat_col in self.gdf.columns:
-                    self.gdf.loc[mask, f'affordability_category_{column}'] = self.gdf.loc[mask, cat_col]
-                
-                # Copy affordability support required if it exists
-                support_col = f'affordability_support_required_{tech_name}'
-                if support_col in self.gdf.columns:
-                    self.gdf.loc[mask, f'affordability_support_required_{column}'] = self.gdf.loc[mask, support_col]
-        
+        self.extract_salvage()
         print('Done')
 
     # TODO: check if this function is still needed
@@ -2283,8 +2398,7 @@ class OnStove(DataProcessor):
         columns_dict['max_benefit_tech'] = 'first'
         return columns_dict
 
-    def maximum_net_benefit(self, techs: list['Technology'], restriction: bool = True, partial_access = True,
-                            target: str = 'net_benefit'):
+    def maximum_net_benefit(self, techs: list['Technology'], restriction: bool = True):
         """Extracts the technology or technology combinations producing the highest net-benefit in each cell.
 
         It saves the technology with highest net-benefit in the ``max_benefi_tech`` column of the :attr:`gdf`
@@ -2313,437 +2427,88 @@ class OnStove(DataProcessor):
         extract_om_costs
         extract_salvage
         """
-        if target == 'net_benefit':
-            value_cols = [col for col in self.gdf if 'net_benefit_' in col]
-            benefit_cols = [col for col in self.gdf if 'benefits_' in col]
-            result_tech = 'max_benefit_tech'
-            result_value = 'maximum_net_benefit'
-            pick_func = 'max'
-            # apply restriction only for net-benefit
-            for benefit, net in zip(benefit_cols, value_cols):
-                self.gdf[net + '_temp'] = self.gdf[net]
-                if restriction in [True, 'yes', 'y', 'Y', 'Yes', 'PositiveBenefits', 'Positive_Benefits']:
-                    self.gdf.loc[self.gdf[benefit] < 0, net + '_temp'] = np.nan
-        elif target == 'cost_income_ratio':
-            value_cols = [col for col in self.gdf if 'cost_income_ratio_' in col]
-            benefit_cols = [col.replace('cost_income_ratio_', 'benefits_') for col in value_cols]
-            result_tech = 'most_affordable_tech'
-            result_value = 'most_affordable_cost_income_ratio'
-            pick_func = 'min'
-            for cost_col, ben_col in zip(value_cols, benefit_cols):
-                self.gdf[cost_col + '_temp'] = self.gdf[cost_col].copy()
-                if ben_col in self.gdf.columns:
-                    self.gdf.loc[self.gdf[ben_col] < 0, cost_col + '_temp'] = np.nan
-        else:
-            raise ValueError("target must be 'net_benefit' or 'cost_income_ratio'")
+        net_benefit_cols = [col for col in self.gdf.columns if 'net_benefit_' in col]
+        benefits_cols = [col for col in self.gdf.columns if 'benefits_' in col]
 
-        temps = [col for col in self.gdf if '_temp' in col]
-        if pick_func == 'max':
-            self.gdf[result_tech] = self.gdf[temps].idxmax(axis=1).astype('string')
-            self.gdf[result_value] = self.gdf[temps].max(axis=1)
-        else:  # min
-            self.gdf[result_tech] = self.gdf[temps].idxmin(axis=1).astype('string')
-            self.gdf[result_value] = self.gdf[temps].min(axis=1)
+        for benefit, net in zip(benefits_cols, net_benefit_cols):
+            self.gdf[net + '_temp'] = self.gdf[net]
+            if restriction in [True, 'yes', 'y', 'Y', 'Yes', 'PositiveBenefits', 'Positive_Benefits']:
+                self.gdf.loc[self.gdf[benefit] < 0, net + '_temp'] = np.nan
 
-        self.gdf[result_tech] = self.gdf[result_tech].str.replace("net_benefit_", "").str.replace("cost_income_ratio_", "").str.replace("_temp", "")
+        temps = [col for col in self.gdf.columns if '_temp' in col]
 
-        if target == 'cost_income_ratio':
-            self.gdf['maximum_net_benefit'] = np.nan
-            for tech_name in self.gdf[result_tech].dropna().unique():
-                mask = self.gdf[result_tech] == tech_name
-                net_ben_col = f'net_benefit_{tech_name}'
-                if net_ben_col in self.gdf.columns:
-                    self.gdf.loc[mask, 'maximum_net_benefit'] = self.gdf.loc[mask, net_ben_col]
-        elif target == 'net_benefit':
-            self.gdf['most_affordable_cost_income_ratio'] = np.nan
-            for tech_name in self.gdf[result_tech].dropna().unique():
-                mask = self.gdf[result_tech] == tech_name
-                cost_ratio_col = f'cost_income_ratio_{tech_name}'
-                if cost_ratio_col in self.gdf.columns:
-                    self.gdf.loc[mask, 'most_affordable_cost_income_ratio'] = self.gdf.loc[mask, cost_ratio_col]
+        best_tech = self.gdf[temps].idxmax(axis=1)
+        best_tech = best_tech.str.replace("net_benefit_", "").str.replace("_temp", "")
+        self.gdf["max_benefit_tech"] = best_tech
 
-        # Partial access adjustment only meaningful for net-benefit
-        if target != 'net_benefit':
-            return
-        if partial_access:
-            # ...existing partial_access block remains unchanged...
-            # (uses benefit/net columns; safe only for net_benefit target)
-            gdf = gpd.GeoDataFrame()
-            gdf_copy = self.gdf.copy()
+        tech_names = [tech.name for tech in techs]
+        for t_name in tech_names:
+            if t_name not in self.gdf.columns:
+                self.gdf[t_name] = 0.0
+
+        remaining_share = pd.Series(1.0, index=self.gdf.index)
+
+        for tech in techs:
+            is_primary = (self.gdf["max_benefit_tech"] == tech.name)
+            if not is_primary.any():
+                continue
+
+            allowed_share = pd.Series(1.0, index=self.gdf[is_primary].index)
+
+            # FIX: Add .loc[is_primary] to tech.households so the indices match perfectly
+            hh_constraint = tech.households.loc[is_primary] < self.gdf.loc[is_primary, 'Households']
+
+            # Apply the capacity factor where the constraint triggers
+            if isinstance(tech.factor, pd.Series):
+                allowed_share.loc[hh_constraint] = tech.factor.loc[is_primary][hh_constraint]
+            else:
+                allowed_share.loc[hh_constraint] = tech.factor
+
+            #Assign the calculated share and deduct it from the remaining pool
+            self.gdf.loc[is_primary, tech.name] = allowed_share
+            remaining_share.loc[is_primary] -= allowed_share
+
+        has_leftovers = remaining_share > 0
+        if has_leftovers.any():
+            # Mask the primary choice's benefits to force the idxmax to find the second best
             for tech in techs:
-                current = (tech.households < gdf_copy['Households']) & \
-                          (gdf_copy[result_tech] == tech.name)
-                dff = gdf_copy.loc[current].copy()
-                if current.sum() > 0:
-                    dff.loc[current, f'net_benefit_{tech.name}_temp'] = np.nan
+                mask = has_leftovers & (self.gdf["max_benefit_tech"] == tech.name)
+                if mask.any():
+                    self.gdf.loc[mask, f'net_benefit_{tech.name}_temp'] = np.nan
 
-                    second_benefit_cols = temps.copy()
-                    second_benefit_cols.remove(f'net_benefit_{tech.name}_temp')
-                    second_best = dff.loc[current, second_benefit_cols].idxmax(axis=1)
+            second_best = self.gdf.loc[has_leftovers, temps].idxmax(axis=1)
+            second_best = second_best.str.replace("net_benefit_", "").str.replace("_temp", "").fillna("None")
 
-                    second_best.replace(np.nan, 'NaN', inplace=True)
-                    second_best = second_best.str.replace("net_benefit_", "")
-                    second_best = second_best.str.replace("_temp", "")
-                    second_best.replace('NaN', np.nan, inplace=True)
+            #Assign whatever share is left to the second best technology
+            for t_name in tech_names:
+                mask = has_leftovers & (second_best == t_name)
+                if mask.any():
+                    self.gdf.loc[mask, t_name] = remaining_share.loc[mask]
 
-                    second_tech_net_benefit = dff.loc[current, second_benefit_cols].max(axis=1)
+        # Only the population that actually switches onto a stove gains its net-benefit; those
+        # already cooking with it are baked into the base fuel it is measured against.
+        share_matrix = np.column_stack([self._switching_share(t_name).to_numpy() for t_name in tech_names])
 
-                    elec_factor = dff['Elec_pop_calib'] / dff['Calibrated_pop']
-                    dff[result_tech] = second_best
-                    dff[result_value] = second_tech_net_benefit
-                    dff['Calibrated_pop'] *= (1 - tech.factor.loc[current])
-                    dff['Households'] *= (1 - tech.factor.loc[current])
+        benefit_matrix = np.column_stack([
+            self.gdf.get(f'net_benefit_{t_name}', pd.Series(0, index=self.gdf.index)).fillna(0)
+            for t_name in tech_names
+        ])
+        self.gdf['maximum_net_benefit'] = (share_matrix * benefit_matrix).sum(axis=1)
 
-                    self.gdf.loc[current, 'Calibrated_pop'] *= tech.factor.loc[current]
-                    self.gdf.loc[current, 'Households'] *= tech.factor.loc[current]
-                    if tech.name == 'Electricity':
-                        dff['Elec_pop_calib'] *= 0
-                    else:
-                        self.gdf.loc[current, 'Elec_pop_calib'] = self.gdf.loc[current, 'Calibrated_pop'] * elec_factor
-                        dff['Elec_pop_calib'] = dff['Calibrated_pop'] * elec_factor
-                    gdf = pd.concat([gdf, dff])
+        #Update 'max_benefit_tech' label to display all adopted tech names combined (e.g. "Biogas and Wood")
+        relevant_df = self.gdf[tech_names].gt(0)
+        bool_matrix = relevant_df.to_numpy(dtype=bool)
+        tech_names_arr = np.array(relevant_df.columns)
 
-            self.gdf = pd.concat([self.gdf, gdf])
+        # In case there are no valid positive benefits, label as 'None'
+        self.gdf['max_benefit_tech'] = [
+            ' and '.join(tech_names_arr[mask]) if mask.any() else 'None'
+            for mask in bool_matrix
+        ]
+        self.gdf.drop(columns=temps, inplace=True)
 
-            for net in value_cols:
-                self.gdf[net + '_temp'] = self.gdf[net]
-
-            temps = [col for col in self.gdf if 'temp' in col]
-
-            for tech in self.gdf[result_tech].unique():
-                index = self.gdf.loc[self.gdf[result_tech] == tech].index
-                self.gdf.loc[index, f'net_benefit_{tech}_temp'] = np.nan
-
-            isna = self.gdf[result_tech].isna()
-
-            if isna.sum() > 0:
-                self.gdf.loc[isna, result_tech] = self.gdf.loc[isna, temps].idxmax(axis=1).astype(str)
-            self.gdf[result_tech] = self.gdf[result_tech].str.replace("net_benefit_", "").str.replace("_temp", "")
-            self.gdf.loc[isna, result_value] = self.gdf.loc[isna, temps].max(axis=1)
 
     # TODO: check if we need this method
-
-    def stove_share_assignment(self, techs: dict[str,dict[str,float]], target: str = 'net_benefit', 
-                               restriction: bool = True, prioritize: bool = True, clear_none: bool = True,
-                               tech_groups: Optional[dict[str, list[str]]] = None):
-        """Extracts the technology or technology combinations producing the highest net-benefit in each cell
-        while achieving user defined shares.
-
-        It saves the technology with highest net-benefit in the ``max_benefi_tech_user_share`` column of the :attr:`gdf`
-        GeoDataframe. This also dictates the benefits and costs extracted in the extract functions.
-
-        Parameters
-        ----------
-        techs: dict of str:float
-            Dictionary with technology names or group names as keys and their user defined share as values.
-        tech_groups: dict[str, list[str]], optional
-            Optional dictionary mapping group names to lists of technology names. If a share key is a group,
-            the share is treated as a single competitive pool among the group's technologies, assigned by
-            the selected target metric (idxmax/idxmin) without equal pre-splitting.
-        target: str, default 'net_benefit'
-            Target to use for the assignment of stoves according to the user defined shares. Options are 'net_benefit' or
-            'cost_income_ratio'.
-        restriction: bool, default True
-            Whether to have the restriction of only selecting technologies producing a positive benefit compared to the
-            baseline. This avoids selecting stoves simply due to them being cheaper.
-
-        See also
-        --------
-        run
-        extract_lives_saved
-        extract_health_costs_saved
-        extract_time_saved
-        extract_opportunity_cost
-        extract_reduced_emissions
-        extract_emissions_costs_saved
-        extract_investment_costs
-        extract_fuel_costs
-        extract_om_costs
-        extract_salvage
-
-        """      
-        if target == 'net_benefit':
-            net_benefit_cols = [col for col in self.gdf if 'net_benefit_' in col]
-            benefits_cols = [col for col in self.gdf if 'benefits_' in col]
-
-            for benefit, net in zip(benefits_cols, net_benefit_cols):
-                if restriction in [True, 'yes', 'y', 'Y', 'Yes', 'PositiveBenefits', 'Positive_Benefits']:
-                    self.gdf.loc[self.gdf[benefit] < 0, net] = np.nan
-            
-            result_tech = 'max_benefit_tech'
-            result_value = 'maximum_net_benefit'
-
-        elif target == 'cost_income_ratio':
-            value_cols = [col for col in self.gdf if 'cost_income_ratio_' in col]
-            benefit_cols = [col.replace('cost_income_ratio_', 'benefits_') for col in value_cols]
-            for cost_col, ben_col in zip(value_cols, benefit_cols):
-                if ben_col in self.gdf.columns:
-                    self.gdf.loc[self.gdf[ben_col] < 0, cost_col] = np.nan
-
-            result_tech = 'most_affordable_tech'
-            result_value = 'most_affordable_cost_income_ratio'
-
-        for region, shares in techs.items():
-            if region == 'Urban':
-                isurban = self.gdf['IsUrban'] > 20
-            else:
-                isurban = self.gdf['IsUrban'] < 20
-
-            techs_shares = dict(sorted(shares.items(), key=lambda item: item[1], reverse=True))
-            total_pop = self.gdf.loc[isurban, 'Calibrated_pop'].sum()
-            tech_target_pop = {tech: int(share * total_pop) for tech, share in techs_shares.items()}
-
-            unassigned_ids = self.gdf.loc[isurban].index.copy() # Control of cells that are unassigned
-            tech_target_pop_unassigned = tech_target_pop.copy() # Control of unassigned population for each technology
-            self.gdf.loc[isurban, result_tech] = None
-            self.gdf.loc[isurban, result_value] = None
-            self.gdf.loc[isurban, 'technology_option'] = None
-
-            # First, handle group shares competitively (no equal split): assign best within-group until group target is met
-            if tech_groups:
-                group_targets = {k: v for k, v in tech_target_pop.items() if k in tech_groups}
-                for group_name, group_target in group_targets.items():
-                    if group_target <= 0:
-                        continue
-                    group_cols = [f"{target}_{t}" for t in tech_groups[group_name] if f"{target}_{t}" in self.gdf.columns]
-                    if len(group_cols) == 0:
-                        # No valid target columns found for this group
-                        tech_target_pop[group_name] = -999
-                        continue
-
-                    # Available cells for assignment
-                    condition = self.gdf.loc[isurban, result_tech].isna()
-                    available_cells = self.gdf.loc[condition & isurban].copy()
-                    if len(available_cells) == 0:
-                        tech_target_pop[group_name] = -999
-                        continue
-
-                    # Pick winning tech per cell within the group based on target metric
-                    if target == 'net_benefit':
-                        # TODO: to prevent idxmax from raising an error when all values are NaN, we need to filterout all rows with nans first
-                        available_cells[result_tech] = available_cells[group_cols].idxmax(axis=1).astype('string')
-                        available_cells[result_value] = available_cells[group_cols].max(axis=1)
-                        sort_ascending = False
-                    else:  # cost_income_ratio
-                        available_cells[result_tech] = available_cells[group_cols].idxmin(axis=1).astype('string')
-                        available_cells[result_value] = available_cells[group_cols].min(axis=1)
-                        sort_ascending = False
-                    available_cells[result_tech] = available_cells[result_tech].str.replace(f"{target}_", "")
-
-                    # Consider only rows where winner is in the group
-                    candidates = available_cells[available_cells[result_tech].isin(tech_groups[group_name])]
-                    if len(candidates) == 0:
-                        tech_target_pop[group_name] = -999
-                        continue
-
-                    candidates = candidates.sort_values(result_value, ascending=sort_ascending)
-                    candidates['cummulative_pop'] = candidates['Calibrated_pop'].cumsum()
-
-                    assigned = candidates[candidates['cummulative_pop'] <= group_target]
-                    if candidates['Calibrated_pop'].sum() > group_target and len(candidates) > len(assigned):
-                        assigned = pd.concat([assigned, candidates.iloc[[len(assigned)]]])
-
-                    assigned_ids = assigned.index.to_list()
-                    assigned_pop = assigned['Calibrated_pop'].sum()
-
-                    # Assign each row to its winning tech within the group
-                    self.gdf.loc[assigned_ids, result_tech] = assigned[result_tech]
-                    self.gdf.loc[assigned_ids, result_value] = assigned[result_value]
-                    self.gdf.loc[assigned_ids, 'technology_option'] = 1
-                    unassigned_ids = unassigned_ids[~unassigned_ids.isin(assigned_ids)]
-                    tech_target_pop[group_name] -= assigned_pop
-                    # remove consumed group share from unassigned dict so tech-level loop ignores group key
-                    if tech_target_pop[group_name] <= 0:
-                        tech_target_pop[group_name] = -999
-
-                # Clean up invalid group entries
-                tech_target_pop_unassigned = {k: v for k, v in tech_target_pop.items() if v > 0 and k not in (tech_groups or {}).keys()}
-            else:
-                tech_target_pop_unassigned = tech_target_pop.copy()
-
-            if prioritize:
-                print(f'Prioritizing technology shares in {region} areas.\n')
-                if region == 'Urban':
-                    priority = ['Electricity', 'Biogas']
-                else:
-                    priority = ['Biogas', 'Electricity']
-
-                for tech in priority:
-                    if tech not in tech_target_pop_unassigned:
-                        continue  
-
-                    pop_unassigned = tech_target_pop_unassigned[tech]
-                    print(f'Prioritizing {tech}.\n')
-
-                    col = [f'{target}_{tech}']
-                    target_pop_assign = pop_unassigned
-
-                    condition = self.gdf.loc[isurban, result_tech].isna()
-                    available_cells = self.gdf.loc[condition & isurban].copy()
-                    if len(available_cells) == 0:
-                        tech_target_pop_unassigned[tech] = -999
-                        print('No available cells to assign, since this is the last technology to be assigned, i.e. worst technology.\n')
-                        continue
-
-                    if target == 'net_benefit':
-                        # TODO: to prevent idxmax from raising an error when all values are NaN, we need to filterout all rows with nans first
-                        available_cells[result_tech] = available_cells[col].idxmax(axis=1).astype('string')
-                    elif target == 'cost_income_ratio':
-                        available_cells[result_tech] = available_cells[col].idxmin(axis=1).astype('string')
-                    available_cells[result_tech] = available_cells[result_tech].str.replace(f"{target}_", "")
-
-                    if target == 'net_benefit':
-                        available_cells[result_value] = available_cells[col].max(axis=1)
-                    elif target == 'cost_income_ratio':
-                        available_cells[result_value] = available_cells[col].min(axis=1)
-
-                    condition = (available_cells[result_tech] == tech)
-                    candidates = available_cells.loc[condition]
-                    if len(candidates) == 0:
-                        if available_cells[f'{target}_{tech}'].isna().all():
-                            tech_target_pop_unassigned[tech] = -999
-                            print('No candidates to assign, since remaining cells are unavailable for this technology.\n')
-                        else:
-                            print(f'No candidates to assign as prioritized technology.\n')
-                        continue
-
-                    candidates = candidates.sort_values(result_value, ascending=False)
-                    candidates['cummulative_pop'] = candidates['Calibrated_pop'].cumsum()
-
-                    assigned = candidates[candidates['cummulative_pop'] <= target_pop_assign]
-                    if candidates['Calibrated_pop'].sum() > target_pop_assign:
-                        len_assigned = [len(assigned)]
-                        assigned = pd.concat([assigned, candidates.iloc[len_assigned]])
-                        print('Share completed assigned plus one cell.')
-
-                    assigned_ids = assigned.index.to_list()
-                    assigned_pop = assigned['Calibrated_pop'].sum()
-
-                    self.gdf.loc[assigned_ids, result_tech] = tech
-                    self.gdf.loc[assigned_ids, result_value] = assigned[result_value]
-                    self.gdf.loc[assigned_ids, 'technology_option'] = 1
-                    unassigned_ids = unassigned_ids[~unassigned_ids.isin(assigned_ids)]
-                    tech_target_pop_unassigned[tech] -= assigned_pop
-                    print(f'Assigned population to {tech}: ', f"{assigned_pop:.2f}", 'Remaining population: ', f"{tech_target_pop_unassigned[tech]:.2f}\n")
-
-                tech_target_pop_unassigned = {k: v for k, v in tech_target_pop_unassigned.items() if v > 0}
-                
-            i = 1
-            while len(tech_target_pop_unassigned) > 0:
-                cols = [f'{target}_{tech}' for tech in tech_target_pop_unassigned]
-                for tech, pop_unassigned in tech_target_pop_unassigned.items():
-                    print(f'Assigning {tech} with target population: ', f"{pop_unassigned:.2f}", f'Attempt as #{i} best technology for the target {target}.')
-                    target_pop_assign = pop_unassigned
-
-                    condition = self.gdf.loc[isurban, result_tech].isna()
-                    available_cells = self.gdf.loc[condition & isurban].copy() # Selects the cells that are available to be assigned a technology.
-                    if len(available_cells) == 0:
-                        tech_target_pop_unassigned[tech] = -999
-                        print('No available cells to assign, since this the last technology to be assigned, i.e. worst technology.\n')
-                        continue
-                    if target == 'net_benefit':
-                        available_cells[result_tech] = available_cells[cols].idxmax(axis=1).astype('string') # Gets the technology with the maximum net benefit for the unassigned candidates.
-                    elif target == 'cost_income_ratio':
-                        available_cells[result_tech] = available_cells[cols].idxmin(axis=1).astype('string')
-                    available_cells[result_tech] = available_cells[result_tech].str.replace(f"{target}_", "")
-                    if target == 'net_benefit':
-                        available_cells[result_value] = available_cells[cols].max(axis=1) # Gets the maximum net benefit for the available cells.
-                    elif target == 'cost_income_ratio':
-                        available_cells[result_value] = available_cells[cols].min(axis=1)
-
-                    condition = (available_cells[result_tech] == tech)
-                    candidates = available_cells.loc[condition]
-                    if len(candidates) == 0:
-                        if available_cells[f'{target}_{tech}'].isna().all():
-                            tech_target_pop_unassigned[tech] = -999
-                            print('No candidates to assign, since remaining cells are unavailable for this technology.\n')
-                            continue
-                        else:
-                            print(f'No candidates to assign as #{i} best option.\n')
-                            continue
-                    if target == 'net_benefit':
-                        candidates = candidates.sort_values(result_value, ascending=False)
-                    elif target == 'cost_income_ratio':
-                        candidates = candidates.sort_values(result_value, ascending=False) # ascending = True, depends on the question being asked regarding affordability.
-                    candidates['cummulative_pop'] = candidates['Calibrated_pop'].cumsum()
-
-                    assigned = candidates[candidates['cummulative_pop'] <= target_pop_assign] # Selects the candidates that are below the target population.
-                    if candidates['Calibrated_pop'].sum() > target_pop_assign:
-                        len_assigned = [len(assigned)]
-                        assigned = pd.concat([assigned, candidates.iloc[len_assigned]])
-                        print('Share completed assigned plus one cell.')
-                    assigned_ids = assigned.index.to_list() # Gets the ids of the assigned candidates.
-                    assigned_pop = assigned['Calibrated_pop'].sum() # Gets the population of the assigned candidates.
-
-                    self.gdf.loc[assigned_ids, result_tech] = tech # Assigns the technology to the assigned candidates.
-                    self.gdf.loc[assigned_ids, result_value] = assigned[result_value] # Assigns the maximum net benefit to the assigned candidates.
-                    self.gdf.loc[assigned_ids, 'technology_option'] = i
-                    unassigned_ids = unassigned_ids[~unassigned_ids.isin(assigned_ids)] # Updates the unassigned ids.
-                    tech_target_pop_unassigned[tech] -= assigned_pop # Updates the target population of the technology.
-                    print(f'Assigned population to {tech}: ', f"{assigned_pop:.2f}", 'Remaining population: ', f"{tech_target_pop_unassigned[tech]:.2f}\n")
-
-                tech_target_pop_unassigned = {k: v for k, v in tech_target_pop_unassigned.items() if v > 0}
-                i += 1
-
-            print(f'Shares after assignment attempt for {region} areas.', self.gdf.loc[isurban].groupby(result_tech)['Calibrated_pop'].sum() / self.gdf.loc[isurban, 'Calibrated_pop'].sum())
-
-            if len(unassigned_ids) > 0:
-                condition = self.gdf[result_tech].isna() # Masks the gdf to see rows where the technology is available and hasn't been assigned a technology yet.
-                self.gdf.loc[condition, result_tech] = 'None'
-
-        print('\nFinal shares ', self.gdf.groupby(result_tech)['Calibrated_pop'].sum() / self.gdf['Calibrated_pop'].sum())
-
-        if clear_none:
-            print(f'\nClearing None assignments by assigning the best available technology for the {target} target.')
-            are_none = self.gdf[self.gdf[result_tech] == 'None'].copy()
-            value_cols = [col for col in self.gdf.columns if col.startswith(f'{target}_')]
-            
-            # Get corresponding net_benefit columns to check for positive values
-            net_benefit_cols = [col.replace('cost_income_ratio_', 'net_benefit_') if 'cost_income_ratio_' in col else col 
-                               for col in value_cols]
-            
-            # Only consider technologies where net_benefit > 0 (restrictions already set NaN for negative benefits earlier)
-            # Additional filter: explicitly check net_benefit > 0
-            for val_col, net_col in zip(value_cols, net_benefit_cols):
-                if net_col in self.gdf.columns:
-                    # Set to NaN where net_benefit is not positive (includes NaN and <=0)
-                    are_none.loc[~(are_none[net_col] > 0), val_col] = np.nan
-            
-            if target == 'net_benefit':
-                are_none[result_tech] = are_none[value_cols].idxmax(axis=1).astype('string')
-                are_none[result_value] = are_none[value_cols].max(axis=1)
-            elif target == 'cost_income_ratio':
-                are_none[result_tech] = are_none[value_cols].idxmin(axis=1).astype('string')
-                are_none[result_value] = are_none[value_cols].min(axis=1)
-            
-            are_none[result_tech] = are_none[result_tech].str.replace(f"{target}_", "")
-
-            assigned_ids = are_none.index.to_list()
-            self.gdf.loc[assigned_ids, result_tech] = are_none[result_tech].values
-            self.gdf.loc[assigned_ids, result_value] = are_none[result_value].values
-            self.gdf.loc[assigned_ids, 'technology_option'] = i
-            print('Final shares after clearing None assignments ', self.gdf.groupby(result_tech)['Calibrated_pop'].sum() / self.gdf['Calibrated_pop'].sum())
-            
-        if target == 'cost_income_ratio':
-            self.gdf['maximum_net_benefit'] = np.nan
-            for tech_name in self.gdf[result_tech].dropna().unique():
-                if tech_name == 'None':
-                    continue
-                mask = self.gdf[result_tech] == tech_name
-                net_ben_col = f'net_benefit_{tech_name}'
-                if net_ben_col in self.gdf.columns:
-                    self.gdf.loc[mask, 'maximum_net_benefit'] = self.gdf.loc[mask, net_ben_col]
-        elif target == 'net_benefit':
-            self.gdf['most_affordable_cost_income_ratio'] = np.nan
-            for tech_name in self.gdf[result_tech].dropna().unique():
-                if tech_name == 'None':
-                    continue
-                mask = self.gdf[result_tech] == tech_name
-                cost_ratio_col = f'cost_income_ratio_{tech_name}'
-                if cost_ratio_col in self.gdf.columns:
-                    self.gdf.loc[mask, 'most_affordable_cost_income_ratio'] = self.gdf.loc[mask, cost_ratio_col]
-
-
     def _add_admin_names(self, admin, column_name):
         if isinstance(admin, str):
             admin = gpd.read_file(admin)
@@ -2754,109 +2519,173 @@ class OnStove(DataProcessor):
         self.gdf.drop('index_right', axis=1, inplace=True)
         self.gdf.sort_index(inplace=True)
 
-    def extract_lives_saved(self, column: str = 'max_benefit_tech'):
-        """Extracts the number of deaths avoided from adopting each stove type selected across the study area and saves
-        the data in the ``deaths_avoided`` column of the :attr:`gdf`.
-        """
-        for tech in self.gdf[column].unique():
-            if tech != 'None':
-                is_tech = self.gdf[column] == tech
-                index = self.gdf.loc[is_tech].index
-                self.gdf.loc[is_tech, "deaths_avoided"] = self.techs[tech].deaths_avoided[index]
+    def extract_lives_saved(self):
+        self.gdf['deaths_avoided'] = 0.0
 
-    def extract_health_costs_saved(self, column: str = 'max_benefit_tech'):
-        """
-        Extracts the health costs avoided from adopting each stove type selected across the study area. The health costs
-        includes costs of avoided deaths, sickness and spillovers.
-        """
-        for tech in self.gdf[column].unique():
-            if tech != 'None':
-                is_tech = self.gdf[column] == tech
-                index = self.gdf.loc[is_tech].index
-                self.gdf.loc[is_tech, "health_costs_avoided"] = self.techs[tech].distributed_morbidity[index] + \
-                                                                self.techs[tech].distributed_mortality[index] + \
-                                                                self.techs[tech].distributed_spillovers_morb[index] + \
-                                                                self.techs[tech].distributed_spillovers_mort[index]
+        tech_lists = self.gdf['max_benefit_tech'].replace('None', '').str.split(' and ')
+        unique_techs = set(tech for sublist in tech_lists for tech in sublist if tech)
 
-    def extract_time_saved(self, column: str = 'max_benefit_tech'):
-        """
-        Extracts the total time saved from adopting each stove type selected across the study area.
-        """
-        for tech in self.gdf[column].unique():
-            if tech != 'None':
-                is_tech = self.gdf[column] == tech
-                index = self.gdf.loc[is_tech].index
-                self.gdf.loc[is_tech, "time_saved"] = self.techs[tech].total_time_saved[index]
+        for tech in unique_techs:
+            # Population left without a stove gains nothing, so it contributes no benefit or cost.
+            if tech == "Unassigned":
+                continue
+            is_tech = self.gdf[tech] > 0
+            index = self.gdf.loc[is_tech].index
+            switching = self._switching_share(tech)
+            self.gdf.loc[is_tech, "deaths_avoided"] += (self.techs[tech].deaths_avoided[index] *
+                                                        switching[index])
 
-    def extract_opportunity_cost(self, column: str = 'max_benefit_tech'):
-        """
-        Extracts the opportunity cost of adopting each stove type selected across the study area.
-        """
-        for tech in self.gdf[column].unique():
-            if tech != 'None':
-                is_tech = self.gdf[column] == tech
-                index = self.gdf.loc[is_tech].index
-                self.gdf.loc[is_tech, "opportunity_cost_gained"] = self.techs[tech].time_value[index]
+    def extract_health_costs_saved(self):
+        self.gdf['health_costs_avoided'] = 0.0
 
-    def extract_reduced_emissions(self, column: str = 'max_benefit_tech'):
-        """
-        Extracts the reduced emissions achieved by adopting each stove type selected across the study area.
-        """
-        for tech in self.gdf[column].unique():
-            if tech != 'None':
-                is_tech = self.gdf[column] == tech
-                index = self.gdf.loc[is_tech].index
-                self.gdf.loc[is_tech, "reduced_emissions"] = self.techs[tech].decreased_carbon_emissions[index]
+        tech_lists = self.gdf['max_benefit_tech'].replace('None', '').str.split(' and ')
+        unique_techs = set(tech for sublist in tech_lists for tech in sublist if tech)
 
-    def extract_investment_costs(self, column: str = 'max_benefit_tech'):
-        """
-        Extracts the total investment costs needed in order to adopt each stove type across the study area.
-        """
-        for tech in self.gdf[column].unique():
-            if tech != 'None':
-                is_tech = self.gdf[column] == tech
-                index = self.gdf.loc[is_tech].index
-                self.gdf.loc[is_tech, "investment_costs"] = self.techs[tech].discounted_investments[index]
+        for tech in unique_techs:
+            # Population left without a stove gains nothing, so it contributes no benefit or cost.
+            if tech == "Unassigned":
+                continue
+            is_tech = self.gdf[tech] > 0
+            index = self.gdf.loc[is_tech].index
+            switching = self._switching_share(tech)
+            self.gdf.loc[is_tech,'health_costs_avoided'] += (
+                    self.techs[tech].distributed_morbidity[index] +
+                    self.techs[tech].distributed_mortality[index] +
+                    self.techs[tech].distributed_spillovers_morb[index] +
+                    self.techs[tech].distributed_spillovers_mort[index]
+                                                    ) * switching[index]
 
-    def extract_om_costs(self, column: str = 'max_benefit_tech'):
-        """
-        Extracts the total operation and maintenance costs needed in order to adopt each stove type across the study area.
-        """
-        for tech in self.gdf[column].unique():
-            if tech != 'None':
-                is_tech = self.gdf[column] == tech
-                index = self.gdf.loc[is_tech].index
-                self.gdf.loc[is_tech, "om_costs"] = self.techs[tech].discounted_om_costs[index]
+    def extract_time_saved(self):
+        self.gdf['time_saved'] = 0.0
 
-    def extract_fuel_costs(self, column: str = 'max_benefit_tech'):
-        """
-        Extracts the total fuel costs needed in order to adopt each stove type across the study area.
-        """
-        for tech in self.gdf[column].unique():
-            if tech != 'None':
-                is_tech = self.gdf[column] == tech
-                index = self.gdf.loc[is_tech].index
-                self.gdf.loc[is_tech, "fuel_costs"] = self.techs[tech].discounted_fuel_cost[index]
+        tech_lists = self.gdf['max_benefit_tech'].replace('None', '').str.split(' and ')
+        unique_techs = set(tech for sublist in tech_lists for tech in sublist if tech)
 
-    def extract_salvage(self, column: str = 'max_benefit_tech'):
-        """
-        Extracts the total salvage costs in order to adopt each stove type across the study area.
-        """
-        for tech in self.gdf[column].unique():
-            if tech != 'None':
-                is_tech = self.gdf[column] == tech
-                index = self.gdf.loc[is_tech].index
-                self.gdf.loc[is_tech, "salvage_value"] = self.techs[tech].discounted_salvage_cost[index]
+        for tech in unique_techs:
+            # Population left without a stove gains nothing, so it contributes no benefit or cost.
+            if tech == "Unassigned":
+                continue
+            is_tech = self.gdf[tech] > 0
+            index = self.gdf.loc[is_tech].index
+            switching = self._switching_share(tech)
+            self.gdf.loc[is_tech, "time_saved"] += (self.techs[tech].total_time_saved.fillna(0)[index] *
+                                                        switching[index])
 
-    def extract_emissions_costs_saved(self, column: str = 'max_benefit_tech'):
-        """
-        Extracts the economic value of the emissions by adopt each stove type across the study area.
-        """
-        for tech in self.gdf[column].unique():
-            if tech != 'None':
-                is_tech = self.gdf[column] == tech
-                index = self.gdf.loc[is_tech].index
-                self.gdf.loc[is_tech, "emission_costs_avoided"] = self.techs[tech].decreased_carbon_costs[index]
+    def extract_opportunity_cost(self):
+        self.gdf['opportunity_cost_gained'] = 0.0
+
+        tech_lists = self.gdf['max_benefit_tech'].replace('None', '').str.split(' and ')
+        unique_techs = set(tech for sublist in tech_lists for tech in sublist if tech)
+
+        for tech in unique_techs:
+            # Population left without a stove gains nothing, so it contributes no benefit or cost.
+            if tech == "Unassigned":
+                continue
+            is_tech = self.gdf[tech] > 0
+            index = self.gdf.loc[is_tech].index
+            switching = self._switching_share(tech)
+            self.gdf.loc[is_tech, "opportunity_cost_gained"] += (self.techs[tech].time_value.fillna(0)[index] *
+                                                        switching[index])
+
+    def extract_reduced_emissions(self):
+        self.gdf['reduced_emissions'] = 0.0
+
+        tech_lists = self.gdf['max_benefit_tech'].replace('None', '').str.split(' and ')
+        unique_techs = set(tech for sublist in tech_lists for tech in sublist if tech)
+
+        for tech in unique_techs:
+            # Population left without a stove gains nothing, so it contributes no benefit or cost.
+            if tech == "Unassigned":
+                continue
+            is_tech = self.gdf[tech] > 0
+            index = self.gdf.loc[is_tech].index
+            switching = self._switching_share(tech)
+            self.gdf.loc[is_tech, "reduced_emissions"] += (self.techs[tech].decreased_carbon_emissions[index] *
+                                                        switching[index])
+
+    def extract_investment_costs(self):
+        self.gdf['investment_costs'] = 0.0
+
+        tech_lists = self.gdf['max_benefit_tech'].replace('None', '').str.split(' and ')
+        unique_techs = set(tech for sublist in tech_lists for tech in sublist if tech)
+
+        for tech in unique_techs:
+            # Population left without a stove gains nothing, so it contributes no benefit or cost.
+            if tech == "Unassigned":
+                continue
+            is_tech = self.gdf[tech] > 0
+            index = self.gdf.loc[is_tech].index
+            switching = self._switching_share(tech)
+            self.gdf.loc[is_tech, "investment_costs"] += (self.techs[tech].discounted_investments[index] *
+                                                        switching[index])
+
+    def extract_om_costs(self):
+        self.gdf['om_costs'] = 0.0
+
+        tech_lists = self.gdf['max_benefit_tech'].replace('None', '').str.split(' and ')
+
+        unique_techs = set(tech for sublist in tech_lists for tech in sublist if tech)
+
+        for tech in unique_techs:
+            # Population left without a stove gains nothing, so it contributes no benefit or cost.
+            if tech == "Unassigned":
+                continue
+            is_tech = self.gdf[tech] > 0
+            index = self.gdf.loc[is_tech].index
+            switching = self._switching_share(tech)
+            self.gdf.loc[is_tech, "om_costs"] += (self.techs[tech].discounted_om_costs[index] *
+                                                        switching[index])
+
+    def extract_fuel_costs(self):
+        self.gdf['fuel_costs'] = 0.0
+
+        tech_lists = self.gdf['max_benefit_tech'].replace('None', '').str.split(' and ')
+
+        unique_techs = set(tech for sublist in tech_lists for tech in sublist if tech)
+
+        for tech in unique_techs:
+            # Population left without a stove gains nothing, so it contributes no benefit or cost.
+            if tech == "Unassigned":
+                continue
+            is_tech = self.gdf[tech] > 0
+            index = self.gdf.loc[is_tech].index
+            switching = self._switching_share(tech)
+            self.gdf.loc[is_tech, "fuel_costs"] += (self.techs[tech].discounted_fuel_cost[index] *
+                                                        switching[index])
+
+    def extract_salvage(self):
+        self.gdf['salvage_value'] = 0.0
+
+        tech_lists = self.gdf['max_benefit_tech'].replace('None', '').str.split(' and ')
+
+        unique_techs = set(tech for sublist in tech_lists for tech in sublist if tech)
+
+        for tech in unique_techs:
+            # Population left without a stove gains nothing, so it contributes no benefit or cost.
+            if tech == "Unassigned":
+                continue
+            is_tech = self.gdf[tech] > 0
+            index = self.gdf.loc[is_tech].index
+            switching = self._switching_share(tech)
+            self.gdf.loc[is_tech, "salvage_value"] += (self.techs[tech].discounted_salvage_cost[index] *
+                                                        switching[index])
+
+    def extract_emissions_costs_saved(self):
+        self.gdf['emission_costs_avoided'] = 0.0
+
+        tech_lists = self.gdf['max_benefit_tech'].replace('None', '').str.split(' and ')
+
+        unique_techs = set(tech for sublist in tech_lists for tech in sublist if tech)
+
+        for tech in unique_techs:
+            # Population left without a stove gains nothing, so it contributes no benefit or cost.
+            if tech == "Unassigned":
+                continue
+            is_tech = self.gdf[tech] > 0
+            index = self.gdf.loc[is_tech].index
+            switching = self._switching_share(tech)
+            self.gdf.loc[is_tech, "emission_costs_avoided"] += (self.techs[tech].decreased_carbon_costs[index] *
+                                                        switching[index])
 
     def extract_wealth_index(self, wealth_index: str, file_type: str = "csv", x_column: str =  "longitude",
                              y_column: str = "latitude", wealth_column: str = "rwi"):
@@ -2876,7 +2705,7 @@ class OnStove(DataProcessor):
             The name of the column containing x-coordinates, only relevant when `file_type = csv`
         y_column: str, default "latitude"
             The name of the column containing y-coordinates, only relevant when `file_type = csv`
-        wealth_column: str, default "rwi"
+        wealth_column: str, default "latitude"
             The name of the column containing the wealth index, only relevant when file type is either `csv`, `point`
             or `polygon`
 
@@ -2935,109 +2764,12 @@ class OnStove(DataProcessor):
         else:
             raise ValueError("file_type needs to be either csv, raster, polygon or point.")
 
-        
-        
-        
-    def income_estimation(self, awe: bool = True, income_data: str = None, pareto_weight: float = 0.32):
-        """Estimates income of each cell in the study area.
-
-        The function approaches income estimation in two possible ways. When income data is provided, it is used to simply interpolate income values
-        in all cells, by corresponding the income values to the relative wealth index ranked (sorted) values. The income data should be a csv file with two columns:
-        percentile and income. The other alternative is to use the relative wealth index to estimate the absolute wealth estimate.
-        The absolute wealth is calculated using the relative wealth index, the Gini coefficient and the GDP per capita of the study area.
-        The relative wealth index, as indicated by [1], can be used to calculate an absolute wealth estimate. Given its use of GDP per capita and Gini coefficient,
-        it can be considered a rough estimation for income. This rough estimation is based on the work by [2], where a function describing wealth distribution in a
-        country was determined as the combination of a Pareto and a lognormal distribution. The two distributions are combined using a weight factor, 
-        which is set to 0.32 by default. The weight factor can be adjusted to fit the specific distribution of wealth in the study area. The authors of [2] 
-        argue that the weight factor of 0.32 captured best the wealth distribution in the study area of their analysis, especially in the case of poorer
-        households. The absolute wealth is then calculated using the inverse cumulative distribution function (ICDF) of the combined distribution function.
-        Relative wealth index values are sorted (or rather ranked) and the ICDF aproximmation corresponds each cell rank. This is later scaled
-        with the GDP per capita and the number of cells in the study area.
-        
-        'Formula: absolute_wealth = ICDF(relative_wealth) * GDP per capita * number of cells / sum(ICDF(relative_wealth))'
-
-        References
-        ----------
-        [1] G. Chi, H. Fang, S. Chatterjee, & J.E. Blumenstock, Microestimates of wealth for all low- and middle-income countries, 
-        Proc. Natl. Acad. Sci. U.S.A. 119 (3) e2113658119, https://doi.org/10.1073/pnas.2113658119 (2022).
-        [2] Hruschka DJ, Gerkey D, Hadley C. Estimating the absolute wealth of households. Bull World Health Organ. 
-        2015 Jul 1;93(7):483-90. doi: 10.2471/BLT.14.147082. Epub 2015 May 15. PMID: 26170506; PMCID: PMC4490812.
-
-        Parameters
-        ----------
-        income_data: str
-            The path to the income data used. The income data should be a csv file with two columns: percentile and income.
-        pareto_weight: float, default 0.32
-            Weight factor for the Pareto distribution to combine it with the lognormal distribution.
-
-        """
-
-        # Calculating the AWE
-
-        # First estimating the distributions
-
-        if awe:
-            gdp_pc = self.specs['gdp_pc']
-            gini = self.specs['gini']
-
-            alpha_pareto = ((1+gini)/(2*gini))
-            xm_pareto = (1-(1/alpha_pareto))*gdp_pc
-
-            x_values = np.linspace(0, 5 * gdp_pc, 1000)  # Mock values to create the distributions
-                                                        # High income values captured by 5 times GPDpc, ASUMPTION
-
-            dist_pareto = stats.pareto(b=alpha_pareto, scale=xm_pareto)
-            cdf_pareto = dist_pareto.cdf(x_values)
-        
-            # Lognormal distribution
-        
-            sigma_lognorm = np.sqrt(2)*stats.norm.ppf((gini+1)/2)
-            mu_lognorm = np.log(gdp_pc)-((sigma_lognorm**2)/2)
-        
-            dist_lognorm = stats.lognorm(s=sigma_lognorm, scale=np.exp(mu_lognorm))
-            cdf_lognorm = dist_lognorm.cdf(x_values)
-
-            # Combined Distribution
-
-            w_pareto = pareto_weight
-            w_lognorm = 1 - w_pareto
-
-            cdf_combined = w_pareto * cdf_pareto + w_lognorm * cdf_lognorm
-
-            # Interpolation ICDF
-
-            icdf = PchipInterpolator(cdf_combined, x_values)
-            n = len(self.gdf)
-            probs = np.linspace(1/n, 1, n)          
-            icdf = icdf(probs)
-
-            #Calculating AWE
-
-            self.gdf = self.gdf.sort_values(by=['relative_wealth'], ascending=True)
-            
-            self.gdf["icdf"] = icdf
-            sum_icdf = np.sum(self.gdf['icdf'])
-            self.gdf['absolute_wealth'] = self.gdf['icdf']*gdp_pc*n/sum_icdf
-
-        if income_data and income_data.strip():
-            self.income_data = True
-            income_data = pd.read_csv(income_data)
-            income = np.array(income_data['income'])
-            percentiles = np.array(income_data['percentile'])/100
-            income = PchipInterpolator(percentiles, income)
-            income = income(probs)
-            self.gdf['income'] = income
-
-
-        self.gdf = self.gdf.sort_index()
-
-
     @staticmethod
     def _re_name(df, labels, variable):
         if labels is not None:
+            df[variable] = df[variable].str.replace('_', ' ')
             for value, label in labels.items():
-                df[variable] = df[variable].str.replace('_', ' ')
-                df.loc[df[variable] == value, variable] = label
+                df.loc[df[variable] == value.replace('_', ' '), variable] = label
             return df
 
     def _points_to_raster(self, dff, variable, cell_width=1000, cell_height=1000,
@@ -3084,28 +2816,16 @@ class OnStove(DataProcessor):
             dff = self.gdf
         height, width = RasterLayer.shape_from_cell(bounds, cell_height, cell_width)
         transform = rasterio.transform.from_bounds(*bounds, width, height)
-        # drop duplicate geometries to avoid duplicate row/col computations
         geometry = dff["geometry"].apply(lambda geom: geom.wkb)
         gdf = dff.loc[geometry.drop_duplicates().index]
-
-        # compute row/col and ensure integer type
         rows, cols = rasterio.transform.rowcol(transform, gdf['geometry'].x, gdf['geometry'].y)
-        rows = np.array(rows, dtype=int)
-        cols = np.array(cols, dtype=int)
-
-        # clip to valid index range [0, height-1] / [0, width-1] to avoid out-of-bounds
-        if rows.size:
-            rows = np.clip(rows, 0, max(0, int(height) - 1))
-        if cols.size:
-            cols = np.clip(cols, 0, max(0, int(width) - 1))
-
-        self.rows = rows
-        self.cols = cols
+        self.rows = np.array(rows)
+        self.cols = np.array(cols)
         self.base_layer = self._empty_raster_from_shape(self.gdf.crs, transform, height, width)
 
     def create_layer(self, variable: str, name: Optional[str] = None,
                      labels: Optional[dict[str, str]] = None, cmap: Optional[dict[str, str]] = None,
-                     metric: str = 'mean', scaling_factor: int = 1,
+                     metric: str = 'mean', 
                      nodata: Optional[Union[float, int]] = None) -> tuple[RasterLayer, dict[int, str], dict[int, str]]:
         """Creates a :class:`RasterLayer` from a column of the main GeoDataFrame (:attr:`gdf`).
 
@@ -3173,9 +2893,6 @@ class OnStove(DataProcessor):
             * ``total``: the total value of the data accounting for all households in the cell.
             * ``per_100k``: the values are calculated per 100 thousand population withing each cell.
             * ``per_household``: average value per househol in each cell.
-        scaling_factor: int, default 1
-            Factor to divide the units of the data and change scale. For example, to change from grams to tons use
-            `scaling_factor=1.000`.
         nodata: float or int
             Defines nodata values to be ignored by the function.
 
@@ -3197,26 +2914,29 @@ class OnStove(DataProcessor):
             dff = self.gdf.copy()
 
         if isinstance(self.gdf[variable].iloc[0], str):
-            if isinstance(labels, dict):
-                dff = self._re_name(dff, labels, variable)
-            dff[variable] = dff[variable].astype(str) + ' {} '.format(self.tech_separator)
-            dff = dff.groupby('index').agg({variable: 'sum', 'geometry': 'first'})
-            dff[variable] = [s[0:len(s) - (len(self.tech_separator) + 2)] for s in dff[variable]]
+            dff = dff.groupby('index').agg({variable: 'first', 'geometry': 'first'})
+
             if isinstance(labels, dict):
                 dff = self._re_name(dff, labels, variable)
 
             dff.loc[dff[variable].isin(['None and None']), variable] = 'None'
 
             if isinstance(cmap, dict):
-                # _codes = {tech: i for i, tech in enumerate(dff[variable].unique())}
-                _codes = {tech: i + 1 for i, tech in enumerate(cmap.keys())}
-                codes = {tech: _codes[tech] for tech in dff[variable].unique()}
-                codes = dict(sorted(codes.items(), key=lambda item: item[1]))
-                # cmap = {_codes[tech]: cmap[tech] for tech in cmap.keys()}
-                cmap = {codes[tech]: cmap[tech] for tech in dff[variable].unique()}
-                cmap = dict(sorted(cmap.items()))
+                # Categories are ranked by their position in ``cmap`` so that the legend follows the order the
+                # colors were declared in, and any category missing from ``cmap`` is appended after the known
+                # ones and takes the fallback grey. Both groups are numbered off a single counter: drawing the
+                # codes from two independent counters let a known and an unknown category land on the same
+                # value, which merged them into one class in the raster and painted one in the other's color.
+                ranking = {tech: i for i, tech in enumerate(cmap.keys())}
+                # Sorting is stable, so categories absent from ``cmap`` keep the order they appear in the data.
+                techs = sorted(dff[variable].unique(),
+                               key=lambda tech: (tech not in ranking, ranking.get(tech, 0)))
+                # Codes start at 1 because 0 is used as the nodata value when rasterizing below.
+                codes = {tech: i + 1 for i, tech in enumerate(techs)}
+                cmap = {codes[tech]: cmap.get(tech, '#999999') for tech in techs}
             else:
-                codes = {tech: i for i, tech in enumerate(dff[variable].unique())}
+                # Also numbered from 1, as a category coded 0 would be read back as nodata and dropped.
+                codes = {tech: i + 1 for i, tech in enumerate(dff[variable].unique())}
 
             if self.rows is not None:
                 if nodata is None:
@@ -3263,83 +2983,15 @@ class OnStove(DataProcessor):
         if name is not None:
             variable = name
         raster = RasterLayer('Output', variable)
-        raster.data = layer / scaling_factor
+        raster.data = layer
         raster.meta = meta
 
         return raster, codes, cmap
 
-    def to_gpkg(self, name: str, variable: Union[str,dict[str, str]],
-               labels: Optional[dict[str, str]] = None,
-               cmap: Optional[dict[str, str]] = None,
-               metric: str = 'mean', scaling_factor: int = 1,
-               nodata: Optional[Union[float, int]] = None,
-               mask: bool = False,
-               mask_nodata: Optional[Union[float, int]] = None,
-               append_subdataset: bool = False):
-        """Creates a RasterLayer and saves it as a ``.gpkg`` file.
-
-        Parameters
-        ----------
-        name: str
-            name of the geopackage.
-        variable: str
-            The column name from the :attr:`gdf` to use.
-        labels: dictionary of str key-value pairs, optional
-            Dictionary with the keys-value pairs to use for the data categories. It is only used for categorical data---
-            see :meth:`create_layer`.
-        cmap: dictionary of str key-value pairs, optional
-            Dictionary with the colors to use for each data category. It is only used for categorical data---see
-            :meth:`create_layer`.
-        metric: str, default 'mean'
-            Metric to use to aggregate data. It is only used for non-categorical data. For available metrics see
-            :meth:`create_layer`.
-        scaling_factor: int, default 1
-            Factor to divide the units of the data and change scale. For example, to change from grams to tons use
-            `scaling_factor=1.000`.
-        nodata: float or int
-            Defines nodata values to be ignored by the function.
-        """
-        if isinstance(variable, dict):
-            var_name = variable.keys()[0]
-            save_name = variable.values()[0]
-        else:
-            var_name = variable
-            save_name = variable
-        raster, codes, cmap = self.create_layer(var_name, labels=labels, cmap=cmap, metric=metric, nodata=nodata,
-                                                scaling_factor=scaling_factor)
-        raster.meta['nodata'] = nodata
-        if mask:   
-            raster.meta['nodata'] = mask_nodata
-            raster.mask(self.mask_layer)
-        raster.save(os.path.join(self.output_directory, name), name=save_name, type='gpkg', append_subdataset=append_subdataset)
-        if codes and cmap:
-            with open(os.path.join(self.output_directory, f'{variable}ColorMap.clr'), 'w') as f:
-                for label, code in codes.items():
-                    r = int(to_rgb(cmap[code])[0] * 255)
-                    g = int(to_rgb(cmap[code])[1] * 255)
-                    b = int(to_rgb(cmap[code])[2] * 255)
-                    f.write(f'{code} {r} {g} {b} 255 {label}\n')
-
-            fields = ['KEY', 'VALUE']
-
-            csv_file = os.path.join(self.output_directory, "Categories.csv")
-            # Open the CSV file with write permission
-            with open(csv_file, "w", newline="") as csvfile:
-                # Create a CSV writer using the field/column names
-                writer = csv.DictWriter(csvfile, fieldnames=fields)
-
-                # Write the header row (column names)
-                writer.writeheader()
-
-                # Write the data
-                writer.writerow({'KEY': 0, 'VALUE': '0: None'})
-                for value, key in codes.items():
-                    writer.writerow({'KEY': key, 'VALUE': f'{key}: {value}'})
-
     def to_raster(self, variable: str,
                   labels: Optional[dict[str, str]] = None,
                   cmap: Optional[dict[str, str]] = None,
-                  metric: str = 'mean', scaling_factor: int = 1,
+                  metric: str = 'mean',
                   nodata: Optional[Union[float, int]] = None,
                   mask: bool = False,
                   mask_nodata: Optional[Union[float, int]] = None):
@@ -3358,14 +3010,10 @@ class OnStove(DataProcessor):
         metric: str, default 'mean'
             Metric to use to aggregate data. It is only used for non-categorical data. For available metrics see
             :meth:`create_layer`.
-        scaling_factor: int, default 1
-            Factor to divide the units of the data and change scale. For example, to change from grams to tons use
-            `scaling_factor=1.000`.
         nodata: float or int
             Defines nodata values to be ignored by the function.
         """
-        raster, codes, cmap = self.create_layer(variable, labels=labels, cmap=cmap, metric=metric, nodata=nodata,
-                                                scaling_factor=scaling_factor)
+        raster, codes, cmap = self.create_layer(variable, labels=labels, cmap=cmap, metric=metric, nodata=nodata)
         if mask:
             raster.meta['nodata'] = mask_nodata
             raster.mask(self.mask_layer)
@@ -3395,7 +3043,1105 @@ class OnStove(DataProcessor):
                 for value, key in codes.items():
                     writer.writerow({'KEY': key, 'VALUE': f'{key}: {value}'})
 
-    def plot(self, variable: str = 'max_benefit_tech', metric='mean',
+    def _tech_series(self, value, index, default: float = 1.0) -> pd.Series:
+        """Normalises a per-settlement technology attribute into a Series aligned on ``index``.
+
+        Attributes such as ``factor`` and ``pop_sqkm`` are set in different places and end up as different things
+        e.g., a Series, a numpy array etc. This normalizes all of these cases to the caller's index.
+
+        Parameters
+        ----------
+        value: Series, array-like, scalar or None
+            The attribute to normalise. ``None`` yields ``default`` everywhere.
+        index: Index
+            Index to align the result on.
+        default: float, default 1.0
+            Value used where the attribute is missing.
+
+        Returns
+        -------
+        Series aligned on ``index``.
+        """
+        if value is None:
+            return pd.Series(default, index=index, dtype=float)
+        if np.isscalar(value):
+            return pd.Series(float(value), index=index, dtype=float)
+
+        if isinstance(value, pd.Series):
+            series = value
+            if not series.index.equals(self.gdf.index) and len(series) == len(self.gdf):
+                series = pd.Series(series.to_numpy(), index=self.gdf.index)
+        else:
+            array = np.asarray(value, dtype=float).ravel()
+            if len(array) != len(self.gdf):
+                raise ValueError(f"Expected a per-settlement value of length {len(self.gdf)}, "
+                                 f"got {len(array)}.")
+            series = pd.Series(array, index=self.gdf.index)
+
+        return series.reindex(index).astype(float).fillna(default)
+
+    def _tech_capacity(self, name: str, index) -> pd.Series:
+        """Share of a settlement's population that a stove can serve at most (between 0 and 1).
+
+        This is the technology's ``factor`` attribute, which :meth:`Technology.net_benefit` sets to
+        1 for unrestricted stoves and which the capacity limited stoves overried.
+
+        See also
+        --------
+        _retain_current_shares
+        conditional_opt
+        """
+        factor = self._tech_series(getattr(self.techs[name], 'factor', None), index, default=1.0)
+        return factor.clip(lower=0.0, upper=1.0)
+
+    def _tech_current_share(self, name: str, index) -> pd.Series:
+        """Share of a settlement's population already cooking with a stove (between 0 and 1).
+
+        See also
+        --------
+        _retain_current_shares
+        """
+        current = self._tech_series(getattr(self.techs[name], 'pop_sqkm', None), index, default=0.0)
+        return current.clip(lower=0.0, upper=1.0)
+
+    _METRIC_ATTRS = {
+        'deaths_avoided': ('deaths_avoided',),
+        'health_costs_avoided': ('distributed_morbidity', 'distributed_mortality',
+                                 'distributed_spillovers_morb', 'distributed_spillovers_mort'),
+        'time_saved': ('total_time_saved',),
+        'opportunity_cost_gained': ('time_value',),
+        'reduced_emissions': ('decreased_carbon_emissions',),
+        'emission_costs_avoided': ('decreased_carbon_costs',),
+        'investment_costs': ('discounted_investments',),
+        'fuel_costs': ('discounted_fuel_cost',),
+        'om_costs': ('discounted_om_costs',),
+        'salvage_value': ('discounted_salvage_cost',),
+    }
+
+    def _tech_metric(self, name: str, metric: str, index) -> np.ndarray:
+        """Value of one metric per household for one stove, for a settlement moving entirely onto it.
+
+        Parameters
+        ----------
+        name: str
+            Name of the stove.
+        metric: str
+            Name of the summary metric, as keyed in :attr:`_METRIC_ATTRS`, or ``maximum_net_benefit``.
+        index: Index
+            Rows to return the value for. May contain repeats.
+
+        Returns
+        -------
+        Array of per household values lined up with ``index``.
+
+        See also
+        --------
+        summary
+        _switching_share
+        """
+        if metric == 'maximum_net_benefit':
+            column = f'net_benefit_{name}'
+            source = self.gdf[column] if column in self.gdf.columns else pd.Series(0.0, index=self.gdf.index)
+            return source.reindex(index).fillna(0.0).to_numpy(dtype=float)
+
+        total = None
+        for attr in self._METRIC_ATTRS.get(metric, ()):
+            value = getattr(self.techs[name], attr, None)
+            if value is None:
+                continue
+            series = self._tech_series(value, self.gdf.index, default=0.0)
+            total = series if total is None else total + series
+        if total is None:
+            return np.zeros(len(index))
+        return total.reindex(index).fillna(0.0).to_numpy(dtype=float)
+
+    def _switching_share(self, name: str) -> pd.Series:
+        """Share of a settlement that moves onto a stove, as opposed to already cooking with it.
+
+        Every benefit and cost of a stove is measured against :attr:`base_fuel`, which is the mix of
+        what people cook with today weighted by each stove's ``pop_sqkm``. A stove that already has
+        adopters in a settlement therefore carries a net-benefit that is diluted by exactly the
+        share already on it, because switching those people to what they already use gains nothing.
+        Multiplying that diluted net-benefit by the *whole* assigned share credits the existing
+        adopters with a switch they never made, which overstates every benefit and cost that
+        follows from it.
+
+        What is needed instead is the share of the people who could still switch that actually did,
+        which is the assigned share less what was already there, over everyone not already on it.
+        Applying that to the diluted net-benefit recovers the benefit of the switches that really
+        happen. Settlements where the stove lost ground contribute nothing rather than a negative,
+        since the model has no mechanism for moving people back onto their old stove.
+
+        That dilution is a property of the all-stove composite, which carries the stove's own base year
+        share. When :meth:`set_base_fuel` narrows the reference to the displaceable stoves the composite
+        holds none of it, and the net-benefit it produces is already the gain of one switch rather than a
+        diluted one. Dividing by everyone not already on the stove would then inflate it a second time, so
+        the plain difference between the assigned and the base year share, which is simply the share that
+        moved, is what applies. :attr:`base_fuel_pool_only` records which of the two the reference
+        was built as, settlement by settlement, so the pairing cannot fall out of step.
+
+        Parameters
+        ----------
+        name: str
+            Name of the stove.
+
+        Returns
+        -------
+        Series over :attr:`gdf` holding the share of each settlement that switches onto the stove.
+
+        See also
+        --------
+        prio
+        maximum_net_benefit
+        _tech_current_share
+        """
+        if name in self.gdf.columns:
+            assigned = self.gdf[name].fillna(0.0).to_numpy(dtype=float)
+        else:
+            assigned = np.zeros(len(self.gdf))
+
+        if name in self.techs:
+            current = self._tech_current_share(name, self.gdf.index).to_numpy(dtype=float)
+        else:
+            current = np.zeros(len(self.gdf))
+
+        # Everyone not already cooking with the stove, which is who the switch is drawn from. Where
+        # the whole settlement already has it there is nobody left to convert.
+        available = 1.0 - current
+        switching = np.divide(assigned - current, available,
+                              out=np.zeros(len(self.gdf)), where=available > 0)
+
+        # Where the reference holds only the displaceable stoves it is undiluted, so the share that
+        # moved applies as it stands.
+        pool_only = getattr(self, 'base_fuel_pool_only', None)
+        if pool_only is not None:
+            pool_only = pd.Series(pool_only, index=self.gdf.index).fillna(False).to_numpy(dtype=bool)
+            switching = np.where(pool_only, assigned - current, switching)
+
+        return pd.Series(switching, index=self.gdf.index).clip(lower=0.0, upper=1.0)
+
+    def switching_matrix(self, groupby: str = None, quantity: str = 'Calibrated_pop') -> pd.DataFrame:
+        """How many people leave each base year stove for each stove they are assigned.
+
+        The optimization never records this. It scores a stove against :attr:`base_fuel`, one composite per
+        settlement, so a switcher carries no memory of what it came off and any split of the switchers across
+        the stoves they left is equally optimal. The marginals alone leave that split wide open.
+
+        What closes it is the composite itself. When :meth:`set_base_fuel` narrows the reference to the
+        displaceable stoves it weights them by their share of that pool, so the benefit every switcher was
+        credited with is the benefit of leaving that mix. Drawing the switchers from the same mix is the only
+        split under which the reported benefits are the ones actually earned; any other split would credit
+        people with a saving the model did not price. So this is an attribution rather than a measurement, but
+        it is the attribution the scoring already assumes.
+
+        Parameters
+        ----------
+        groupby: str, optional
+            Column of :attr:`gdf` to break the matrix down by, for example ``'Name'`` or ``'IsUrban'``.
+            Defaults to a single national matrix.
+        quantity: str, default 'Calibrated_pop'
+            Column of :attr:`gdf` to count in. Pass ``'Households'`` to count households instead.
+
+        Returns
+        -------
+        Frame of the stoves left down the rows and the stoves moved onto across the columns, carrying the
+        ``groupby`` value as a further row level when one is given.
+
+        See also
+        --------
+        set_base_fuel
+        _switching_share
+        """
+        pool = getattr(self, 'base_fuel_pool', None)
+        weights = getattr(self, 'base_fuel_weights', None)
+        if not pool or weights is None:
+            raise ValueError("No displaceable pool recorded. Run set_base_fuel(displaceable_only=True) "
+                             "before asking where switchers came from.")
+
+        # Stoves the optimization can move people onto, which is everything it assigns that is not itself
+        # part of the pool being emptied.
+
+        destinations = [name for name, tech in self.techs.items()
+                        if name in self.gdf.columns and tech.name not in pool]
+        counted = self.gdf[quantity]
+
+        flows = {}
+        for target in destinations:
+            assigned = self.gdf[target].fillna(0.0)
+            current = self._tech_current_share(target, self.gdf.index)
+            moved = (assigned - current).clip(lower=0.0) * counted
+            for source in pool:
+                flows[(source, target)] = moved * weights[source]
+
+        frame = pd.DataFrame(flows)
+        if groupby is not None:
+            frame = frame.groupby(self.gdf[groupby]).sum()
+            frame = frame.stack(level=0, future_stack=True)
+            frame.index.names = [groupby, 'left']
+            return frame.sort_index()
+        totals = frame.sum()
+        totals.index.names = ['left', 'moved onto']
+        return totals.unstack(level=1)
+
+    def _retain_current_shares(self, gdf, techs: list) -> pd.DataFrame:
+        """Determines the share of each stove that is already in use and should be kept in place.
+
+        Future shares describe where each stove should end up, not how many new adopters it needs.
+        Without this step the optimization reaches those shares from scratch, which lets it move
+        people off a stove they already cook with in order to give the same share to a different
+        settlement.
+
+        Parameters
+        ----------
+        gdf: GeoDataFrame
+            The urban or rural settlements currently being assessed in :meth:`conditional_opt`.
+        techs: list of str
+            Stove names under consideration, including the ``dummy`` placeholder.
+
+        Returns
+        -------
+        DataFrame indexed like ``gdf`` with one column per stove in ``techs``, holding the share of
+        each settlement's population to keep on that stove.
+
+        See also
+        --------
+        conditional_opt
+        _check_tech
+        _tech_capacity
+        _tech_current_share
+        """
+        retained = pd.DataFrame(0.0, index=gdf.index, columns=techs)
+        total_pop = gdf['Calibrated_pop'].sum()
+
+        for t in techs:
+            if t == 'dummy':
+                continue
+
+            if not getattr(self.techs[t], 'in_target', False):
+                continue
+
+            current = self._tech_current_share(t, gdf.index)
+            if not (current > 0).any():
+                continue
+
+            feasible = gdf[f'net_benefit_{t}'].notna()
+            current = current.where(feasible, 0.0)
+
+            # pop_sqkm is read from the base year rasters while the capacity factor is derived by
+            # the model, so the two can disagree
+            retained[t] = np.minimum(current, self._tech_capacity(t, gdf.index))
+
+        # A settlement cannot have more than all of its population already served.
+        row_total = retained.sum(axis=1)
+        over_row = row_total > 1.0
+        if over_row.any():
+            retained.loc[over_row] = retained.loc[over_row].div(row_total[over_row], axis=0)
+            print((f"Scaled back retained shares in {int(over_row.sum()):,} settlements where the current "
+                   f"shares summed to more than 100%.").replace(',', ' '))
+
+        kept_pop = float(retained.mul(gdf['Calibrated_pop'], axis=0).to_numpy().sum())
+        if kept_pop > 0:
+            print((f"\nRetaining current adoption for {kept_pop:,.0f} people "
+                   f"({kept_pop / total_pop * 100:.1f}% of the area).").replace(',', ' '))
+
+        return retained
+
+    def conditional_opt(self, urban: bool = True, tol: float =0.001, solver: str = 'decomposition',
+                        per_switcher: bool = True):
+        """Does a linear optimization with stoves given by the user, using the certified decomposition by default (HiGHS as fallback or alternative).
+
+        Determines where people should be adopting each stove to achieve shares given by `future_share_urban` or
+        `future_share_rural`. This is done using a linear optimization where the objective function is to maximize
+        net-benefits (by default with the certified price decomposition, falling back to HiGHS when it cannot
+        certify the result; a HiGHS method can also be selected through `solver`). This function also calls the :meth:`_check_tech` method to ensure that each stove has a future
+        share that is possible. The function adds columns for each stove with values between 0 and 1 in each row, 0
+        being 0% of the population having a stove and 1 being that 100% have the stove in the settlement. The function
+        has to be run for urban and rural areas separately.
+
+        Parameters
+        ----------
+        urban: bool, default True
+            Determines if the urban or rural settlements are assessed. Default is True (Urban)
+        tol: float, default 0.001
+            The tolerance given to shares in the linear optmization determining how much each share can differ from
+            what the user entered into the future_share_urban` or `future_share_rural`
+        solver: str, default 'decomposition'
+            ``'decomposition'`` solves the share LP by price decomposition (:func:`onstove._share_lp.solve_share_lp`),
+            which only accepts a result it can certify as optimal against a dual bound. When it cannot certify one,
+            that tolerance is solved with HiGHS (``'highs-ipm'``) instead. Any other value is passed as the method to
+            :func:`scipy.optimize.linprog`; ``'highs-ipm'`` reproduces the earlier HiGHS-only behaviour.
+        per_switcher: bool, default True
+            Whether to value a stove by what the households moving onto it gain, rather than by what the average
+            household in the settlement gains.
+
+        See also
+        --------
+        run
+        _check_tech
+        prio
+        _switching_share
+        """
+        tech = []
+        share = []
+
+        # Add a dummy technology with a very small share. This stops the optimization to fail, but it is too small to be
+        # seen in results
+        self.gdf['net_benefit_dummy'] = 0.0
+        self.gdf["dummy"] = -1e-12
+        tech.append("dummy")
+        share.append(1e-12)
+
+        # Run twice in code, urban and rural shares.
+        if urban:
+            print("\n---URBAN---")
+            mask = self.gdf['IsUrban'] > 20
+            total_pop = self.gdf.loc[mask[mask].index, "Calibrated_pop"].sum()
+            for name, tech_obj in self.techs.items():
+                if tech_obj.future_share_urban > 0:
+                    share.append(tech_obj.future_share_urban)
+                    tech.append(name)
+                    if name not in self.gdf.columns:
+                        self.gdf[name] = 0.0
+        else:
+            print("\n---RURAL---")
+            mask = self.gdf['IsUrban'] < 20
+            total_pop = self.gdf.loc[mask[mask].index, "Calibrated_pop"].sum()
+            for name, tech_obj in self.techs.items():
+                if tech_obj.future_share_rural > 0:
+                    share.append(tech_obj.future_share_rural)
+                    tech.append(name)
+                    if name not in self.gdf.columns:
+                        self.gdf[name] = 0.0
+
+        # Filter data
+        res = self.gdf[mask].copy()
+
+        # Determine what people already cook with, so the shares below are reached on top of the
+        # base year adoption instead of being redistributed from scratch.
+        retained = self._retain_current_shares(res, tech)
+
+        # Ensure shares work
+        res, tech, share = self._check_tech(res, tech, share, retained=retained)
+
+        # Filtering out traditional stoves
+        tech_filtered = []
+        share_filtered = []
+
+        for t, s in zip(tech, share):
+            if t == 'dummy' or self.techs[t].in_target:
+                tech_filtered.append(t)
+                share_filtered.append(s)
+
+        tech = tech_filtered
+        share = share_filtered
+        retained = retained[tech]
+
+        # Count number of options per row and determine which rows only have one option and which ones do not
+        nb_cols = [f'net_benefit_{t}' for t in tech]
+        net_benefit_mat = res[nb_cols].to_numpy()
+        feasible_mask = ~np.isnan(net_benefit_mat)
+        feasible_counts = feasible_mask.sum(axis=1)
+
+        # Settlements where the dummy is the only feasible column have no modern stove available at all (every
+        # real net_benefit_{tech} is NaN there). They can never contribute to any target share.
+        no_option_mask = feasible_counts <= 1
+        if no_option_mask.any():
+            no_option_rows = res.index[no_option_mask]
+            res = res.loc[~no_option_mask]
+            retained = retained.loc[res.index]
+            feasible_mask = feasible_mask[~no_option_mask]
+            feasible_counts = feasible_counts[~no_option_mask]
+
+        single_option_mask = feasible_counts == 2  # 2 due to dummy
+        preassigned_rows = res.index[single_option_mask]
+        multioption_rows = res.index[feasible_counts > 2]
+
+        # Share of each settlement that every stove is able to serve
+        capacity = pd.DataFrame({t: (self._tech_capacity(t, res.index) if t in self.techs
+                                     else pd.Series(1.0, index=res.index)) for t in tech},
+                                index=res.index)
+
+        # Determine which stove to pre-assign
+        stove_indices = feasible_mask[single_option_mask][:,1:].argmax(axis=1) + 1  # First stove is the dummy
+        tech_array = np.array(tech)
+        stove_names = tech_array[stove_indices]
+
+        # A single-option settlement is given the share its one feasible stove can actually serve
+        # rather than a flat 100%
+        preassigned_capacity = capacity.to_numpy()[single_option_mask][np.arange(len(stove_indices)),
+                                                                       stove_indices]
+
+        # Update the unfiltered dataframe with preassigned stoves
+        row_idx = self.gdf.index.get_indexer(preassigned_rows)
+        col_idx_map = {name: i for i, name in enumerate(tech)}
+        col_idx = np.array([col_idx_map[t] for t in stove_names], dtype=int)
+        gdf_array = self.gdf[tech].to_numpy(copy=True)
+        gdf_array[row_idx, col_idx] = preassigned_capacity
+        self.gdf[tech] = gdf_array
+
+        # Track population assigned through pre-assignments
+        pop_preassigned = res.loc[preassigned_rows, 'Calibrated_pop'].to_numpy()
+        achieved_share = np.zeros(len(tech))
+        for j, stove in enumerate(tech):
+            assigned_to_j = stove_indices == j
+            achieved_share[j] = (pop_preassigned[assigned_to_j] * preassigned_capacity[assigned_to_j]).sum()
+        total_preassigned = pop_preassigned.sum()
+
+        # TODO: Automatically pre-assign stoves that reach their max_share to all rows they can be used at
+
+        # Only keep the multioption_rows which have not been given a stove yet
+        res = res.loc[multioption_rows.intersection(res.index)]
+        retained = retained.loc[res.index]
+        capacity = capacity.loc[res.index]
+
+        # Numpy arrays needed later for maximization
+        populations = res['Calibrated_pop'].to_numpy()
+        households = res['Households'].to_numpy()
+        remaining_pop = populations.sum()
+
+        # Nothing is left to choose between, for instance when a single stove is targeted and every
+        # settlement was therefore pre-assigned above. Report what the pre-assignment reached and
+        # stop.
+        if len(res) == 0 or remaining_pop <= 0:
+            print("Every settlement had a single option and was pre-assigned, so there is nothing left "
+                  "to optimize.")
+            pop = self.gdf.loc[mask, 'Calibrated_pop'].to_numpy()
+            for tech_name, target in zip(tech, share):
+                if tech_name == "dummy":
+                    continue
+                achieved = np.sum(self.gdf.loc[mask, tech_name].to_numpy() * pop) / total_pop
+                print(f"{tech_name}: Target = {target:.3f}, Achieved = {achieved:.3f}")
+            print("   ")
+            del self.gdf["dummy"]
+            del self.gdf["net_benefit_dummy"]
+            return
+
+        # Recalculate shares of all stoves after pre-assignments have been done
+        new_share = [max(0, share[j] * (remaining_pop + total_preassigned) - achieved_share[j]) / remaining_pop
+                     if remaining_pop > 0 else 0.0 for j in range(len(tech))]
+
+        # reconciled bounds before solving.
+        if remaining_pop > 0:
+            new_share = np.asarray(new_share, dtype=float)
+            # Most each stove could serve if it took every settlement it is able to reach.
+            lp_capacity = capacity.mul(populations, axis=0).sum().to_numpy() / remaining_pop
+            # Least each stove must hold, being what its current users already occupy.
+            retained_floor = retained.mul(populations, axis=0).sum().to_numpy() / remaining_pop
+
+            out_of_reach = new_share > lp_capacity + tol
+            if out_of_reach.any():
+                print("\nThe following shares cannot be reached by the settlements left after "
+                      "pre-assignment and have been lowered to what those settlements can serve:")
+                for j in np.flatnonzero(out_of_reach):
+                    if tech[j] != 'dummy':
+                        print(f" - {tech[j]}: {new_share[j] * 100:.1f}% -> {lp_capacity[j] * 100:.1f}%")
+
+            new_share = np.maximum(np.minimum(new_share, lp_capacity), retained_floor)
+
+            # Every settlement can only be given away once, so the bands cannot ask for more than
+            # the whole remaining population between them. Anything over is taken back off the
+            # part of each band that sits above its retained floor.
+            if new_share.sum() > 1:
+                slack = new_share - retained_floor
+                pool = slack.sum()
+                if pool > 0:
+                    new_share = retained_floor + slack * max(0.0, (1.0 - retained_floor.sum()) / pool)
+            new_share = list(new_share)
+
+        # Build optimization vectors using household count
+        net_benefit_mat = res[nb_cols].to_numpy() * households[:, None]
+
+        if per_switcher:
+            current = np.column_stack([self._tech_current_share(t, res.index).to_numpy() if t in self.techs
+                                       else np.zeros(len(res)) for t in tech])
+
+            # Where the reference holds only the displaceable stoves the net-benefit is already the gain of one
+            # switch, so dividing would inflate it a second time. Same pairing as _switching_share.
+            pool_only = getattr(self, 'base_fuel_pool_only', None)
+            if pool_only is not None:
+                pool_only = pd.Series(pool_only, index=self.gdf.index).reindex(res.index)
+                current[pool_only.fillna(False).to_numpy(dtype=bool)] = 0.0
+
+            net_benefit_mat = net_benefit_mat / np.clip(1.0 - current, 1e-6, None)
+            print("Valuing each stove by what the households switching onto it gain, not the settlement average.")
+
+        # Print problem size
+        print(f"Settlements: {len(res)}, Stoves: {len(tech) - 1}, "
+              f"Variables: {int(np.count_nonzero(~np.isnan(net_benefit_mat))) - len(res)}")
+
+        # The HiGHS matrices are only built when HiGHS runs (the solver asked for, or a fallback
+        # from the decomposition), once, and reused for every tolerance.
+        highs_lp = None
+        highs_method = 'highs-ipm' if solver == 'decomposition' else solver
+
+        if solver == 'decomposition':
+            # The dummy column only keeps HiGHS from failing; the decomposition does not need it.
+            assert tech[0] == 'dummy'
+            dec_cost = -net_benefit_mat[:, 1:] / 1e6
+            dec_lower = retained.to_numpy()[:, 1:]
+            dec_upper = np.maximum(capacity.to_numpy()[:, 1:], dec_lower)
+            dec_share = np.asarray(new_share, dtype=float)[1:]
+
+        # A_ub and b_ub are inequality constraints: the first block ensures the sum of techs in each row is at most
+        # 1 (any remainder implicitly stays on the current/traditional stove), the second and third blocks ensure
+        # each stove reaches its urban/rural targets +- a tolerance. bounds = limits for each stove on each row
+        max_tol = 0.1
+        retry_factor = 2
+        tol_current = tol
+
+        while True:
+            X = None
+            run_highs = solver != 'decomposition'
+            is_basic = is_infeasible = False
+
+            if solver == 'decomposition':
+                start = time()
+                dec = solve_share_lp(dec_cost, dec_lower, dec_upper, populations,
+                                     (dec_share - tol_current) * remaining_pop,
+                                     (dec_share + tol_current) * remaining_pop)
+                seconds = time() - start
+                if dec.status == 'optimal':
+                    print(f"Status: Optimal (decomposition: {dec.iterations} price rounds, {dec.n_tied} tied "
+                          f"settlements, gap {dec.objective - dec.bound:.1e}, {seconds:.0f} s)")
+                    X = np.column_stack([np.zeros(len(res)), dec.x])
+                elif dec.status == 'infeasible':
+                    is_infeasible = True
+                else:
+                    print(f"Decomposition could not certify the result ({dec.message}); "
+                          "solving with HiGHS instead.")
+                    run_highs = True
+
+            if run_highs:
+                if highs_lp is None:
+                    highs_lp = self._build_highs_lp(net_benefit_mat, retained, capacity, populations,
+                                                    new_share, remaining_pop, tol)
+                c_vals, A_ub, b_row_ub, bounds, row_idx_lp, col_idx_lp = highs_lp
+                b_ub = np.concatenate([
+                    b_row_ub,
+                    np.array(
+                        [(s + tol_current) * remaining_pop for s in new_share] +
+                        [-(s - tol_current) * remaining_pop for s in new_share], dtype=np.float64
+                    )
+                ])
+
+                solver_options = {
+                    "threads": 0
+                }
+
+                result = linprog(c=c_vals,
+                                 A_ub=A_ub, b_ub=b_ub, bounds=bounds,
+                                 method=highs_method, options=solver_options)
+
+                print("Status:", result.message)
+                is_basic = ("basic" in result.message.lower())
+                # Stoves compete for the same settlements, so bands that are each reachable on their
+                # own can still be out of reach together. Widening the tolerance loosens how closely
+                # every share has to be met and is the same lever used for a basic solution.
+                is_infeasible = ("infeasible" in result.message.lower())
+
+                if result.success:
+                    X = np.zeros((len(res), len(tech)))
+                    X[row_idx_lp, col_idx_lp] = result.x
+
+            if X is not None:
+                # Successful solve: apply results
+                self._write_allocation(res.index, tech, X)
+                pop = self.gdf.loc[mask, 'Calibrated_pop'].to_numpy()
+                for tech_name, target in zip(tech, share):
+                    if tech_name == "dummy":
+                        continue
+                    assign = self.gdf.loc[mask, tech_name].to_numpy()
+                    achieved = np.sum(assign * pop) / total_pop
+                    print(f"{tech_name}: Target = {target:.3f}, Achieved = {achieved:.3f}")
+
+                print("   ")
+                break
+
+            elif is_basic or is_infeasible:
+                tol_current *= retry_factor
+                reason = "a basic solution" if is_basic else "an infeasible problem"
+                print(f"Solver returned {reason}. Increasing tolerance to {tol_current:.5f} and retrying.")
+
+                if tol_current > max_tol:
+                    raise ValueError(
+                        f"Tolerance exceeded maximum ({max_tol}). Optimization failed. The shares asked for "
+                        "cannot be met together by the settlements available, even after loosening how "
+                        "closely each one has to be reached. Either lower the future shares of the "
+                        "restricted stoves, or add stoves that can serve the same settlements.")
+
+            else:
+                raise ValueError(f"Optimization failed: {result.message}")
+
+        del self.gdf["dummy"]
+        del self.gdf["net_benefit_dummy"]
+
+    def _build_highs_lp(self, net_benefit_mat, retained, capacity, populations, new_share, remaining_pop, tol):
+        """Builds the sparse share LP that :meth:`conditional_opt` hands to :func:`scipy.optimize.linprog`.
+
+        One variable per available (settlement, stove) pair, including the dummy stove. The share
+        bands depend on the tolerance, so the caller builds ``b_ub`` from ``b_row_ub``, ``new_share``
+        and ``remaining_pop`` at every tolerance it tries; ``tol`` does not change the matrices.
+
+        Returns
+        -------
+        ``(c_vals, A_ub, b_row_ub, bounds, row_idx_lp, col_idx_lp)``, where ``row_idx_lp`` and
+        ``col_idx_lp`` give the settlement and stove position of each variable.
+
+        See also
+        --------
+        conditional_opt
+        """
+        valid_mask = ~np.isnan(net_benefit_mat)
+        row_idx_lp, col_idx_lp = np.where(valid_mask)
+        c_vals = -net_benefit_mat[valid_mask] / 1e6
+        var_counter = len(c_vals)
+        n_rows = len(populations)
+        n_tech = len(new_share)
+
+        # Variable-specific bounds.
+        # The lower bound is the share already cooking with the stove, which keeps those people in
+        # place instead of letting the optimization move them onto something else to hand the same
+        # share to a different settlement. The upper bound is the share the stove is able to serve
+        # there: the potential for electricity and biogas, and everyone for the rest.
+        lower_bounds = retained.to_numpy()[row_idx_lp, col_idx_lp]
+        upper_bounds = capacity.to_numpy()[row_idx_lp, col_idx_lp]
+        # Retained adoption is clipped to capacity in _retain_current_shares, so this only guards
+        # against floating point noise leaving a lower bound a hair above its upper bound.
+        upper_bounds = np.maximum(upper_bounds, lower_bounds)
+        bounds = list(zip(lower_bounds, upper_bounds))
+
+        # Builds a sparse matrix (not sure if this messes up accuracy, but makes things much faster).
+        # The sparse matrix removes all NaNs, revelant if no biogas or electricity in the settlement
+        #
+        # Row-level constraint: with in_target == False technologies (e.g. traditional biomass/charcoal) removed
+        # from `tech`, any population not assigned to one of the remaining (targeted) technologies implicitly stays
+        # on its current/traditional stove.
+        data_row = np.ones_like(c_vals)
+        A_row_ub = sp.coo_matrix((data_row, (row_idx_lp, np.arange(var_counter))), shape=(n_rows, var_counter)).tocsr()
+        b_row_ub = np.ones(n_rows)
+
+        # Determine the inequality constraints
+        # Total shares ± tolerance
+        data_share = populations[row_idx_lp]
+        A_share = sp.coo_matrix((data_share, (col_idx_lp, np.arange(var_counter))), shape=(n_tech, var_counter))
+        # Compressing to gain speed
+        A_ub = sp.vstack([A_row_ub, A_share, -A_share]).tocsr()
+
+        return c_vals, A_ub, b_row_ub, bounds, row_idx_lp, col_idx_lp
+
+    def _write_allocation(self, rows: pd.Index, tech: list[str], X: np.ndarray) -> None:
+        """Writes the solved shares ``X`` (one row per settlement in ``rows``, one column per stove in
+        ``tech``, 0 where a stove is unavailable) into :attr:`gdf` in a single assignment.
+
+        See also
+        --------
+        conditional_opt
+        """
+        row_pos = self.gdf.index.get_indexer(rows)
+        values = self.gdf[tech].to_numpy(dtype=float, copy=True)
+        values[row_pos] = X
+        self.gdf[tech] = values
+
+    def prio(self, unassigned_threshold: float = 0.5, min_share: float = 0.05):
+        """Extracts the technology or technology combinations producing the highest net-benefit in each cell.
+
+        It saves the technology with highest net-benefit in the ``max_benefit_tech`` column of the :attr:`gdf`
+        GeoDataframe. This also dictates the benefits and costs extracted in the extract functions. This function is
+        only used in cases when :meth:`conditional_opt` method is used.
+
+        The stoves rarely reach everyone in a settlement, either because the shares asked for do not add up to the
+        whole population or because a stove runs out of the capacity to serve more of it. The share left over is
+        saved in the ``Unassigned`` column, and settlements where it is large enough get ``Unassigned`` added to
+        their entry in ``max_benefit_tech`` so that the population still without access is visible in the summary
+        and on the maps instead of being dropped.
+
+        Two labels are written. ``max_benefit_tech`` names every stove a settlement holds any share of at all, which
+        is what the extract methods and :meth:`summary` read, so that no population goes unaccounted for. The
+        optimization often leaves a trace of several stoves in the same settlement, though, which makes that label
+        long and turns a map of it into hundreds of near identical categories. ``main_benefit_tech`` therefore names
+        at most the two largest stoves holding a meaningful share, and prefixes them with "Mainly" where a
+        meaningful part of the settlement is left without a stove, so that "Electricity and Unassigned" reads as
+        "Mainly Electricity". It is meant for plotting. Do not summarise on it: the shares it leaves out belong to
+        real people who would then be counted nowhere.
+
+        Parameters
+        ----------
+        unassigned_threshold: float, default 0.5
+            How much of a settlement has to be left without a stove before ``Unassigned`` is added to its entry in
+            ``max_benefit_tech``. The default only flags settlements where most of the population is still without
+            access, which keeps the number of categories on a map down. Use 0 to account for every settlement that
+            falls short of full access, or 1 to never flag any.
+        min_share: float, default 0.05
+            How much of a settlement a stove has to hold before it is named in ``main_benefit_tech``. Applies to the
+            unassigned share as well. Raising it gives a map with fewer, broader categories.
+
+        See also
+        --------
+        conditional_opt
+        maximum_net_benefit
+        summary
+        """
+        filtered_techs = [key for key, value in self.techs.items() if getattr(value, "future_share_urban", 0) > 0 or
+                          getattr(value, "future_share_rural", 0) > 0]
+
+        relevant_df = self.gdf[filtered_techs].gt(0)
+        bool_matrix = relevant_df.to_numpy(dtype=bool)
+        tech_names = np.array(relevant_df.columns)
+        # Clipped because of potential rounding errors, which would otherwise show up as a
+        # negative population without access.
+        self.gdf['Unassigned'] = (1 - self.gdf[filtered_techs].sum(axis=1)).clip(lower=0)
+
+        short_of_access = (self.gdf['Unassigned'] > unassigned_threshold).to_numpy()
+        self.gdf['max_benefit_tech'] = [
+            ' and '.join(list(tech_names[mask]) + (['Unassigned'] if short else [])) if mask.any() else 'Unassigned'
+            for mask, short in zip(bool_matrix, short_of_access)]
+
+        # The plotting label
+        stove_shares = self.gdf[filtered_techs].fillna(0).to_numpy()
+        ranked = np.argsort(-stove_shares, axis=1, kind='stable')[:, :1]
+        # Sorted back into column order
+        ranked.sort(axis=1)
+        top_shares = np.take_along_axis(stove_shares, ranked, axis=1)
+        worth_naming = top_shares > min_share
+        short_on_map = (self.gdf['Unassigned'] > min_share).to_numpy()
+        # Only reachable if min_share is set high enough that nothing at all can clear it; name the settlement
+        # after its largest share rather than leaving it blank.
+        largest = stove_shares.argmax(axis=1)
+
+        labels = []
+        for cols, named, short, big in zip(ranked, worth_naming, short_on_map, largest):
+            stoves = [tech_names[c] for c, ok in zip(cols, named) if ok]
+            if stoves:
+                labels.append(('Mainly ' if short else '') + ' and '.join(stoves))
+            elif short:
+                labels.append('Unassigned')
+            else:
+                labels.append(tech_names[big])
+        self.gdf['main_benefit_tech'] = labels
+
+        net_benefit_cols = [col for col in self.gdf.columns
+                            if 'net_benefit_' in col and not col.endswith('_temp')]
+        for col in net_benefit_cols:
+            self.gdf[col + '_temp'] = self.gdf[col]
+
+        tech_cols = [col for col in filtered_techs if col in self.gdf.columns]
+
+        # Only the population that actually switches onto a stove gains its net-benefit; those
+        # already cooking with it are baked into the base fuel it is measured against.
+        share_matrix = np.column_stack([self._switching_share(tech).to_numpy() for tech in tech_cols])
+
+        benefit_matrix = np.column_stack([
+            self.gdf.get(f'net_benefit_{tech}_temp', pd.Series(0, index=self.gdf.index)).fillna(0)
+            for tech in tech_cols])
+
+        self.gdf['maximum_net_benefit'] = (share_matrix * benefit_matrix).sum(axis=1)
+
+        self.gdf.drop(columns=[col + '_temp' for col in net_benefit_cols], inplace=True, errors='ignore')
+
+    def _check_tech(self, gdf, techs: list, shares: list, retained=None):
+        """Checks and modifies the shares given by the user in `future_share_urban` or `future_share_rural` for the
+        conditional optimizaton.
+
+        Function does four things: 1) ensures that the share is 100%, if the share is lower the shares of each stove
+        will be increased, otherwise decreased, 2) ensures that the entered stoves can reach a total of 100%, 3) ensures
+        that restricted stoves that can not reach the entire population have feasible shares, 4) ensures that no stove
+        is asked to end up below the share it already holds in the base year. The function reads in a
+        geodataframe with the rows currently assessed in :meth:`conditional_opt` method, a list with the stove with
+        future shares and a list with the shares of each stove. The function returns new lists, one with the stove names
+        and one with the new adjusted shares.
+
+        Parameters
+        ----------
+        gdf: GeoDataFrame
+            Geodataframe created from the main input file including only the rows that correspond to either urban or
+            rural areas depending on what the user is running in the :meth:`conditional_opt` method.
+        techs: list of Technology
+            List of stoves included in the analysis. These stoves are those with either `future_share_urban` or
+            `future_share_rural`
+        shares:
+            Shares of each stove read from `future_share_urban` or `future_share_rural`.
+        retained: DataFrame, optional
+            Per settlement shares that are already in use and will be kept in place, as built by
+            :meth:`_retain_current_shares`. Used as a floor so a stove is never asked to shrink
+            below what it already holds. If ``None`` no floor is applied.
+
+        Returns
+        -------
+        updated_techs
+            List stove names
+        updated_shares
+            List of updated shares
+
+        See also
+        --------
+        conditional_opt
+        """
+        # Total Population
+        total_pop = gdf['Calibrated_pop'].sum()
+
+        # Population each stove is able to serve in every settlement
+        capacity_pop = pd.DataFrame(index=gdf.index)
+        for t in techs:
+            factor = self._tech_capacity(t, gdf.index) if t in self.techs else 1.0
+            capacity_pop[t] = (gdf['Calibrated_pop'] * factor).where(gdf[f"net_benefit_{t}"].notna(), other=0)
+
+        tech_dict = dict(zip(techs, shares))
+
+        # Shares to 100%
+        current_sum = sum(tech_dict.values())
+        if abs(current_sum - 1) > 1e-9:
+            tech_dict = {k: v / current_sum for k, v in tech_dict.items()}
+            print("\nThe total share is not 100%, the shares have been updated to ensure the sum is equal to "
+                  "100%.")
+
+        max_dict = {t: capacity_pop[t].sum() / total_pop for t in techs}
+
+        # Determine which stoves are restricted and where they are available
+        restricted = [t for t in techs if gdf[f"net_benefit_{t}"].isna().any()]
+
+        # Determine population for the restricted stoves per row
+        nb_cols = [f"net_benefit_{t}" for t in restricted]
+
+        available_pop = capacity_pop[restricted]
+
+        # Union population, to determine what the max share of the sum of restricted stoves can be
+        max_pop_per_row = available_pop.max(axis=1)
+        max_total = max_pop_per_row.sum() / total_pop
+        max_total = math.floor(max_total * 1000) / 1000
+
+        user_total = sum(max_dict[t] for t in restricted)
+        difference = user_total - max_total
+
+        # If we have more population assigned than we can and more than 1 restricted stove
+        if difference > 0 and len(restricted) > 1 and sum(tech_dict[t] for t in restricted) > max_total:
+            # Get net-benefits for all rows for restricted stoves
+            nbs = gdf[nb_cols].values.copy()
+
+            # Replace NaNs with -inf so they are ranked last and ignored during argsort
+            nbs[np.isnan(nbs)] = -np.inf
+
+            # Extract share limits for each restricted stove
+            limits = np.column_stack([capacity_pop[t].fillna(0).values for t in restricted])
+
+            # Track remaining pop per row
+            rem_pop = gdf["Calibrated_pop"].fillna(0).values.copy()
+
+            # Array to store the allocated populations for the restricted stoves
+            alloc = np.zeros_like(nbs)
+
+            # Rank stoves from highest to lowest net benefit for each row (descending)
+            sorted_idx = np.argsort(-nbs, axis=1)
+
+            # allocation loop
+            for choice in range(len(restricted)):
+                # Get the column index of the stove ranked at 'choice' for each row
+                current_stove_idx = sorted_idx[:, choice]
+
+                # Check if this choice actually has a valid net benefit (not -inf)
+                valid_mask = nbs[np.arange(len(gdf)), current_stove_idx] != -np.inf
+
+                # The population limit for the chosen stove in that row
+                limit = limits[np.arange(len(gdf)), current_stove_idx]
+
+                # Allocate the minimum of what's remaining vs the stove's capacity limit
+                to_allocate = np.minimum(rem_pop, limit)
+
+                # Only allocate if the stove is mathematically valid for that row
+                to_allocate[~valid_mask] = 0
+
+                # Add to the stove's total allocation and subtract from remaining population
+                alloc[np.arange(len(gdf)), current_stove_idx] += to_allocate
+                rem_pop -= to_allocate
+
+            # Update max_dict with the final cascaded shares
+            for idx, t in enumerate(restricted):
+                max_dict[t] = alloc[:, idx].sum() / total_pop
+
+        # Share of the area each stove already holds in the base year and will keep. This is the
+        # floor the shares are held above below, so that reaching a future share means adding to
+        # today's adopters rather than replacing them.
+        if retained is not None:
+            retained_pop = retained.mul(gdf['Calibrated_pop'], axis=0).sum()
+            min_dict = {t: float(retained_pop.get(t, 0.0)) / total_pop for t in techs}
+        else:
+            min_dict = {t: 0.0 for t in techs}
+
+        # Print max capacities, do not include dummy
+        print("\nThe max possible shares for each included stove is:")
+        for k, v in max_dict.items():
+            if k != "dummy":
+                current = min_dict[k]
+                line = f" - {k}: {v * 100:.1f}%  (Population: {int(round(v * total_pop)):,})"
+                if current > 0:
+                    line += f", of which {current * 100:.1f}% is already in use"
+                print(line.replace(',', ' '))
+
+        max_dict["dummy"] = 0
+        min_dict["dummy"] = 0
+
+        # Ensure at least 100% is achievable
+        if sum(max_dict.values()) < 1:
+            raise ValueError("Impossible to reach a total share of 100%. The stoves have too many restrictions."
+                             " Either add additional stoves, or remove some restrictions")
+
+        # Existing adoption cannot be undone, so if it already adds up to more than everyone there
+        # is no set of shares that can be reached.
+        if sum(min_dict.values()) > 1 + 1e-9:
+            raise ValueError(f"The stoves already in use cover {sum(min_dict.values()) * 100:.1f}% of the "
+                             "population, which is more than 100%. Check the pop_sqkm of each stove.")
+
+        # A stove can never end up below what it already holds, nor above what it can reach, so
+        # clamp every share into that band and then move the difference from 100% around until it
+        # closes. Handing a share out (the total came in under 100%) is limited by how much room
+        # each stove has left below its maximum, and taking one back (the total came in over) by
+        # how far each stove sits above the share it already holds.
+        for k in tech_dict:
+            tech_dict[k] = min(max(tech_dict[k], min_dict[k]), max_dict[k])
+
+        tol = 1e-9
+        for _ in range(100):
+            difference = 1.0 - sum(tech_dict.values())
+            if abs(difference) <= tol:
+                break
+            if difference > 0:
+                room = {k: max_dict[k] - tech_dict[k] for k in tech_dict if max_dict[k] - tech_dict[k] > tol}
+            else:
+                room = {k: tech_dict[k] - min_dict[k] for k in tech_dict if tech_dict[k] - min_dict[k] > tol}
+            room_sum = sum(room.values())
+            if room_sum <= tol:
+                raise ValueError("Impossible to reach a total share of 100%. The stoves have too many restrictions."
+                                 " Either add additional stoves, or remove some restrictions")
+            for k, available in room.items():
+                move = min(available, abs(difference) * (available / room_sum))
+                tech_dict[k] += move if difference > 0 else -move
+
+        # Print the results
+        updated_techs = list(tech_dict.keys())
+        updated_shares = list(tech_dict.values())
+
+        if np.allclose(updated_shares, shares, atol=1e-9):
+            print("\nThe entered stove shares are:")
+        else:
+            print("\nThe stove shares have been updated to ensure feasibility:")
+
+        for key in updated_techs:
+            if key != "dummy":
+                print(f" - {key}: {tech_dict[key] * 100:.1f}% (Population: {int(round(tech_dict[key] * total_pop)):,})"
+                      .replace(',', ' '))
+        print("\n")
+
+        return gdf, updated_techs, updated_shares
+
+    def get_labels_and_cmap(self, variable: str = 'max_benefit_tech',
+                            base_colors: Optional[dict] = None,
+                            clean_names: Optional[dict] = None,
+                            tech_cols: Optional[list] = None):
+        """
+        Generates labels and a blended colormap based on the data in the GDF.
+
+        Parameters
+        ----------
+        variable: str, default 'max_benefit_tech'
+            The column in the GDF to analyze.
+        base_colors: dict, optional
+            Dictionary mapping cleaned names to hex colors.
+        clean_names: dict, optional
+            Dictionary mapping raw tech names to pretty names.
+        tech_cols: list, optional
+            List of column names in the GDF representing the technology shares.
+        """
+
+        if base_colors is None:
+            base_colors = {
+                "Biomass": '#E6194B', "Biomass ICS (ND)": '#911EB4', "Biomass ICS (FD)": '#F58231',
+                "Pellets ICS (FD)": '#F032E6', "Charcoal": '#00C2C7', "Charcoal ICS": '#AAB900',
+                "Biogas": '#3CB44B', "LPG": '#4363D8', "Electricity": '#FFB300'
+            }
+
+        if clean_names is None:
+            clean_names = {
+                'Collected_Traditional_Biomass': 'Biomass',
+                'Collected_Improved_Biomass': 'Biomass ICS (ND)',
+                'Traditional_Charcoal': 'Charcoal',
+                'Biomass Forced Draft': 'Biomass ICS (FD)',
+                'Pellets Forced Draft': 'Pellets ICS (FD)'
+            }
+
+        if tech_cols is None:
+            tech_cols = [
+                'Biogas', 'Charcoal ICS', 'Electricity', 'LPG',
+                'Pellets Forced Draft', 'Biomass Forced Draft',
+                'Collected_Improved_Biomass', 'Collected_Traditional_Biomass', "Charcoal"
+            ]
+
+        def blend_colors(c1, c2):
+            return mc.to_hex((np.array(mc.to_rgb(c1)) + np.array(mc.to_rgb(c2))) / 2)
+
+        def lighten_color(c, amount: float = 0.45):
+            """Mixes a colour towards white, used to mark a settlement that is only partly served."""
+            rgb = np.array(mc.to_rgb(c))
+            return mc.to_hex(rgb + (1.0 - rgb) * amount)
+
+        available_tech_cols = [col for col in tech_cols if col in self.gdf.columns]
+
+        labels = {}
+        cmap = {}
+        unique_cats = self.gdf[variable].dropna().unique()
+
+        for cat in unique_cats:
+            # Clean the raw category string immediately
+            cat_str = str(cat).strip()
+
+            # prio's plotting label marks a settlement that is only partly served with a "Mainly" prefix. Keep it
+            # out of the way while the stove names are worked out, then put it back, so that "Mainly X" stays
+            # distinct from "X" instead of collapsing onto it.
+            partly_served = cat_str.startswith('Mainly ')
+            body = cat_str[len('Mainly '):] if partly_served else cat_str
+
+            parts = [p.strip() for p in body.split(" and ")]
+            if len(parts) > 2:
+                # A label naming more than two stoves is too long for a legend, so it is cut down to the two
+                # holding the most population across the settlements in this category.
+                subset = self.gdf[self.gdf[variable] == cat]
+                ranked = [c for c in available_tech_cols if c in parts] or available_tech_cols
+                parts = sorted(subset[ranked].sum().nlargest(2).index.tolist())
+
+            new_label = " and ".join(clean_names.get(p, p) for p in parts)
+            if partly_served:
+                new_label = f'Mainly {new_label}'
+
+            labels[cat] = new_label
+
+            # "Mainly X" from prio's plotting label is X with part of the settlement still without a stove. The
+            # colour is looked up under the stove's own name and then lightened, so a partly served settlement
+            # reads as a paler shade of the same colour instead of falling through to grey.
+            partly_served = new_label.startswith('Mainly ')
+            lookup = new_label[len('Mainly '):] if partly_served else new_label
+
+            if " and " in lookup:
+                parts = lookup.split(" and ")
+                t1 = parts[0].strip()
+                t2 = parts[1].strip()
+
+                c1 = base_colors.get(t1)
+                c2 = base_colors.get(t2)
+
+                if c1 and c2:
+                    color = blend_colors(c1, c2)
+                else:
+                    color = "#999999"  # Fallback if a base color is missing
+            else:
+                color = base_colors.get(lookup.strip(), "#999999")
+
+            if partly_served and color != "#999999":
+                color = lighten_color(color)
+
+            cmap[cat] = color
+            cmap[new_label] = color
+
+        return labels, cmap
+
+    def plot(self, variable: str, metric='mean',
              labels: Optional[dict[str, str]] = None,
              cmap: Union[dict[str, str], str] = 'viridis',
              cumulative_count: Optional[tuple[float, float]] = None,
@@ -3406,8 +4152,6 @@ class OnStove(DataProcessor):
              legend: bool = True, legend_title: str = '', legend_cols: int = 1,
              legend_position: tuple[float, float] = (1.02, 0.6),
              legend_prop: Optional[dict] = None,
-             colorbar: bool = True,
-             colorbar_kwargs: Optional[dict] = None,
              stats: bool = False,
              stats_kwargs: Optional[dict] = None,
              scale_bar: Optional[dict] = None, north_arrow: Optional[dict] = None,
@@ -3609,7 +4353,7 @@ class OnStove(DataProcessor):
         RasterLayer.plot
         VectorLayer.plot
         """
-        raster, codes, cmap = self.create_layer(variable, labels=labels, cmap=cmap, 
+        raster, codes, cmap = self.create_layer(variable, labels=labels, cmap=cmap,
                                                 metric=metric, nodata=nodata)
         if isinstance(admin_layer, gpd.GeoDataFrame):
             admin_layer = admin_layer
@@ -3629,8 +4373,7 @@ class OnStove(DataProcessor):
                          categories=codes, legend_position=legend_position,
                          admin_layer=admin_layer, title=title, legend=legend,
                          legend_title=legend_title, legend_cols=legend_cols, rasterized=rasterized,
-                         ax=ax, legend_prop=legend_prop, colorbar=colorbar, 
-                         colorbar_kwargs=colorbar_kwargs, scale_bar=scale_bar, north_arrow=north_arrow)
+                         ax=ax, legend_prop=legend_prop, scale_bar=scale_bar, north_arrow=north_arrow)
 
         if save_style:
             if codes:
@@ -3647,9 +4390,9 @@ class OnStove(DataProcessor):
 
         return ax
 
-    def _add_statistics(self, ax, variable: str ='max_benefit_tech', kwargs: Optional[dict] = None):
+    def _add_statistics(self, ax, variable='max_benefit_tech', kwargs: Optional[dict] = None):
         _kwargs = {'extra_stats': None, 'stats_position': (1.02, 0.9), 'pad': 0, 'sep': 6,
-                   'fontsize': 10, 'fontcolor': 'black', 'fontweight': 'normal',
+                   'fontsize': 10, 'fontcolor': 'black', 'fontweight': 'normal', 'variable': None,
                    'box_props': dict(boxstyle='round', facecolor='#f1f1f1ff', edgecolor='lightgray')}
         if kwargs is not None:
             _kwargs = deep_update(_kwargs, kwargs)
@@ -3662,8 +4405,11 @@ class OnStove(DataProcessor):
             for name, stat in _kwargs['extra_stats'].items():
                 extra_text.append(TextArea(name, textprops=font_props))
                 extra_values.append(TextArea(stat, textprops=font_props))
-                
-        summary = self.summary(total=True, pretty=False, variable=variable, remove_none=True)
+
+        stats_variable = _kwargs.get('variable')
+        if stats_variable is None:
+            stats_variable = 'max_benefit_tech' if 'max_benefit_tech' in self.gdf.columns else variable
+        summary = self.summary(total=True, pretty=False, variable=stats_variable, remove_none=True)
         deaths = TextArea("Deaths avoided", textprops=font_props)
         health = TextArea("Health costs avoided", textprops=font_props)
         emissions = TextArea("Emissions avoided", textprops=font_props)
@@ -3676,7 +4422,7 @@ class OnStove(DataProcessor):
         health_costs_avoided = summary.loc['total', 'health_costs_avoided'] / 1000
         reduced_emissions = summary.loc['total', 'reduced_emissions']
         time_saved = summary.loc['total', 'time_saved']
-        # total_costs = (summary.loc['total', 'investment_costs'] + summary.loc['total', 'fuel_costs'] + 
+        # total_costs = (summary.loc['total', 'investment_costs'] + summary.loc['total', 'fuel_costs'] +
                        # summary.loc['total', 'om_costs'] - summary.loc['total', 'salvage_value'])
 
         deaths = TextArea(f"{deaths_avoided:,.0f} pp/yr", textprops=font_props)
@@ -3684,7 +4430,7 @@ class OnStove(DataProcessor):
         emissions = TextArea(f"{reduced_emissions:,.2f} Mton", textprops=font_props)
         time = TextArea(f"{time_saved:,.2f} h/hh.day", textprops=font_props)
         # costs = TextArea(f"{total_costs:,.2f} MUS$", textprops=font_props)
-        
+
         values_vbox = VPacker(children=[deaths, health, emissions, time, *extra_values], pad=0, sep=6, align='right')
 
         hvox = HPacker(children=[texts_vbox, values_vbox], pad=_kwargs['pad'], sep=_kwargs['sep'])
@@ -3890,58 +4636,122 @@ class OnStove(DataProcessor):
         pd.DataFrame
             A dataframe containing the summary information grouped by the selected `variable`.
         """
-        if variable == 'max_benefit_tech':
-            label = 'Max benefit technology'
-            variable_value = 'maximum_net_benefit'
-        elif variable == 'most_affordable_tech':
-            label = 'Most affordable technology'
-            variable_value = 'most_affordable_cost_income_ratio'
         dff = self.gdf.copy()
+
         if labels is not None:
             dff = self._re_name(dff, labels, variable)
-        for attribute in [variable_value, 'deaths_avoided', 'health_costs_avoided', 'time_saved',
-                          'opportunity_cost_gained', 'reduced_emissions', 'emission_costs_avoided',
-                          'investment_costs', 'fuel_costs', 'om_costs', 'salvage_value']:
-            dff[attribute] *= dff['Households']
-        summary = dff.groupby([variable]).agg({'Calibrated_pop': lambda row: np.nansum(row) / 1000000,
-                                                         'Households': lambda row: np.nansum(row) / 1000000,
-                                                         variable_value: lambda row: np.nansum(row) / 1000000,
-                                                         'deaths_avoided': 'sum',
-                                                         'health_costs_avoided': lambda row: np.nansum(row) / 1000000,
-                                                         'time_saved': 'sum',
-                                                         'opportunity_cost_gained': lambda row: np.nansum(
-                                                             row) / 1000000,
-                                                         'reduced_emissions': lambda row: np.nansum(row) / 1000000000,
-                                                         'emission_costs_avoided': lambda row: np.nansum(row) / 1000000,
-                                                         'investment_costs': lambda row: np.nansum(row) / 1000000,
-                                                         'fuel_costs': lambda row: np.nansum(row) / 1000000,
-                                                         'om_costs': lambda row: np.nansum(row) / 1000000,
-                                                         'salvage_value': lambda row: np.nansum(row) / 1000000,
-                                                         })
+            dff.rename(columns=labels, inplace=True)
+
+        # Split combined stoves into separate rows
+        dff[variable] = dff[variable].astype(str)
+        dff['split_cats'] = dff[variable].str.split(' and ')
+        dff = dff.explode('split_cats').rename(columns={'split_cats': 'category'})
+
+        # Get share values from columns matching stove names
+        share_values = dff.to_numpy()
+        cat_cols = list(dff.columns)
+        category_idx = [cat_cols.index(cat) if cat in cat_cols else None for cat in dff['category']]
+        shares = np.array([row[idx] if idx is not None else 0 for row, idx in zip(share_values, category_idx)])
+        dff['share'] = shares
+
+        households_raw = dff['Households'].copy()
+
+        scale_cols = ['Calibrated_pop', 'Households', 'maximum_net_benefit', 'deaths_avoided',
+                      'health_costs_avoided', 'time_saved', 'opportunity_cost_gained',
+                      'reduced_emissions', 'emission_costs_avoided', 'investment_costs',
+                      'fuel_costs', 'om_costs', 'salvage_value']
+        benefit_cols = [c for c in scale_cols if c not in ('Calibrated_pop', 'Households')]
+
+        # Population and households do split between the stoves of a settlement in proportion to their shares.
+        dff[['Calibrated_pop', 'Households']] = dff[['Calibrated_pop', 'Households']].multiply(dff['share'], axis=0)
+
+        # Benefits and costs do not. Each stove carries its own attributes, holding the value per household of a
+        # full transition onto it, and those differ widely between stoves. Splitting a settlement's combined total
+        # in proportion to the shares would credit every stove with the others' performance, and would apply the
+        # share a second time on top of the one the extract methods already applied, which understates the totals
+        # wherever a settlement is not fully served. Each stove's contribution is therefore rebuilt from its own
+        # attributes here. Categories that are not stoves, ``Unassigned`` above all, keep a contribution of zero.
+        category_of = {name: (labels.get(name, name.replace('_', ' ')) if labels is not None else name)
+                       for name in self.techs}
+        category_arr = dff['category'].to_numpy()
+        rebuilt = {col: np.zeros(len(dff)) for col in benefit_cols}
+        for name in self.techs:
+            rows = category_arr == category_of[name]
+            if not rows.any():
+                continue
+            index = dff.index[rows]
+            switching = self._switching_share(name).reindex(index).fillna(0.0).to_numpy()
+            for col in benefit_cols:
+                rebuilt[col][rows] = self._tech_metric(name, col, index) * switching
+        for col in benefit_cols:
+            dff[col] = rebuilt[col]
+
+        # Update grouping variable
+        dff[variable] = dff['category']
+        dff.drop(columns=['category', 'share'], inplace=True)
+
+        for col in ['maximum_net_benefit', 'deaths_avoided', 'health_costs_avoided', 'time_saved',
+                    'opportunity_cost_gained', 'reduced_emissions', 'emission_costs_avoided',
+                    'investment_costs', 'fuel_costs', 'om_costs', 'salvage_value']:
+            dff[col] *= households_raw
+
+        agg_map = {
+            'Calibrated_pop': lambda x: np.nansum(x) / 1000000,
+            'Households': lambda x: np.nansum(x) / 1000000,
+            'maximum_net_benefit': lambda x: np.nansum(x) / 1000000,
+            'deaths_avoided': 'sum',
+            'health_costs_avoided': lambda x: np.nansum(x) / 1000000,
+            'time_saved': 'sum',
+            'opportunity_cost_gained': lambda x: np.nansum(x) / 1000000,
+            'reduced_emissions': lambda x: np.nansum(x) / 1000000000,
+            'emission_costs_avoided': lambda x: np.nansum(x) / 1000000,
+            'investment_costs': lambda x: np.nansum(x) / 1000000,
+            'fuel_costs': lambda x: np.nansum(x) / 1000000,
+            'om_costs': lambda x: np.nansum(x) / 1000000,
+            'salvage_value': lambda x: np.nansum(x) / 1000000,
+        }
+
+        summary = dff.groupby(variable).agg(agg_map)
+
+        # Report the population without access across every settlement, not only the ones that passed the
+        # threshold to be labelled Unassigned on the maps, so that the population in the summary adds up to the
+        # whole study area. Note this was previously written through a chained assignment
+        # (``summary.loc[row][col] = ...``), which silently does nothing on current pandas.
+        if 'Unassigned' in self.gdf.columns:
+            no_access_pop = float((self.gdf['Calibrated_pop'] * self.gdf['Unassigned']).sum()) / 1000000
+            no_access_hh = float((self.gdf['Households'] * self.gdf['Unassigned']).sum()) / 1000000
+            if no_access_pop > 0:
+                if 'Unassigned' not in summary.index:
+                    summary.loc['Unassigned'] = 0.0
+                summary.loc['Unassigned', 'Calibrated_pop'] = no_access_pop
+                summary.loc['Unassigned', 'Households'] = no_access_hh
+
         if remove_none:
-            summary.drop('None', errors='ignore', inplace=True)
+            summary.drop('Unassigned', errors='ignore', inplace=True)
         summary.reset_index(inplace=True)
         if total:
-            total = summary[summary.columns[1:]].sum().rename('total')
-            total[variable] = 'total'
-            summary = pd.concat([summary, total.to_frame().T])
+            total_row = summary[summary.columns[1:]].sum().rename('total')
+            total_row[variable] = 'total'
+            summary = pd.concat([summary, total_row.to_frame().T], ignore_index=False)
 
         summary['time_saved'] /= (summary['Households'] * 1000000 * 365)
         if pretty:
-            summary.rename(columns={variable: label,
-                                    'Calibrated_pop': 'Population (Million)',
-                                    'Households': 'Households (Millions)',
-                                    variable_value: 'Total net benefit (MUSD)',
-                                    'deaths_avoided': 'Total deaths avoided (pp/yr)',
-                                    'health_costs_avoided': 'Health costs avoided (MUSD)',
-                                    'time_saved': 'hours/hh.day',
-                                    'opportunity_cost_gained': 'Opportunity cost avoided (MUSD)',
-                                    'reduced_emissions': 'Reduced emissions (Mton CO2eq)',
-                                    'emission_costs_avoided': 'Emission costs avoided (MUSD)',
-                                    'investment_costs': 'Investment costs (MUSD)',
-                                    'fuel_costs': 'Fuel costs (MUSD)',
-                                    'om_costs': 'O&M costs (MUSD)',
-                                    'salvage_value': 'Salvage value (MUSD)'}, inplace=True)
+            summary.rename(columns={
+                variable: 'Max benefit technology',
+                'Calibrated_pop': 'Population (Million)',
+                'Households': 'Households (Millions)',
+                'maximum_net_benefit': 'Total net benefit (MUSD)',
+                'deaths_avoided': 'Total deaths avoided (pp/yr)',
+                'health_costs_avoided': 'Health costs avoided (MUSD)',
+                'time_saved': 'hours/hh.day',
+                'opportunity_cost_gained': 'Opportunity cost avoided (MUSD)',
+                'reduced_emissions': 'Reduced emissions (Mton CO2eq)',
+                'emission_costs_avoided': 'Emission costs avoided (MUSD)',
+                'investment_costs': 'Investment costs (MUSD)',
+                'fuel_costs': 'Fuel costs (MUSD)',
+                'om_costs': 'O&M costs (MUSD)',
+                'salvage_value': 'Salvage value (MUSD)'
+            }, inplace=True)
 
         return summary
 
@@ -4368,13 +5178,10 @@ class OnStove(DataProcessor):
         line1 = geom_vline(xintercept=q1, color="#4D4D4D", size=0.8, linetype="dashed")
         line3 = geom_vline(xintercept=q3, color="#4D4D4D", size=0.8, linetype="dashed")
 
-        plot = hist + line1 + line3
+        hist = hist + line1 + line3
 
-        fig = plot.draw()  # get the matplotlib figure object
-        for ax in fig.axes:
-            for im in ax.images:
-                if hasattr(im.get_array(), "setflags"):
-                    im.get_array().setflags(write=True)
+        # get figure to annotate
+        fig = hist.draw()  # get the matplotlib figure object
         plt.close()
         ax = fig.axes[0]  # get the matplotlib axes (more than one if faceted)
 
@@ -4499,17 +5306,36 @@ class OnStove(DataProcessor):
             Figure object used to plot the distribution
         """
         if best_mix:
-            if fill == 'max_benefit_tech':
-                fill_value = 'maximum_net_benefit'
-            elif fill == 'most_affordable_tech':
-                fill_value = 'most_affordable_cost_income_ratio'
-            df = self.gdf[[fill, 'Calibrated_pop', 'Households', fill_value,
-                           'health_costs_avoided', 'opportunity_cost_gained', 'emission_costs_avoided',
-                           'investment_costs', 'salvage_value', 'fuel_costs', 'om_costs', 
-                           'relative_wealth', 'value_of_time']].copy()
+            # 1. Start with a copy of the full GDF to access share columns
+            df = self.gdf.copy()
+
+            # Apply labels to the rows and the column headers
             df = self._re_name(df, labels, fill)
+            if labels is not None:
+                df.rename(columns=labels, inplace=True)
+
             cat = fill
-            tech_list = df.groupby(fill)[['Calibrated_pop']].sum()
+
+            # 2. Explode blended technologies into separate rows
+            df[cat] = df[cat].astype(str)
+            df['split_cats'] = df[cat].str.split(' and ')
+            df = df.explode('split_cats').rename(columns={'split_cats': 'category'})
+
+            # 3. Look up shares for each technology per row
+            share_values = df.to_numpy()
+            cat_cols = list(df.columns)
+            category_idx = [cat_cols.index(c) if c in cat_cols else None for c in df['category']]
+            shares = np.array([row[idx] if idx is not None else 0 for row, idx in zip(share_values, category_idx)])
+
+            # 4. Proportional scaling of households and population
+            df['Households'] = df['Households'] * shares
+            df['Calibrated_pop'] = df['Calibrated_pop'] * shares
+
+            # Overwrite the category column with exploded base techs
+            df[cat] = df['category']
+
+            # Sort tech_list for consistent ordering
+            tech_list = df.groupby(cat)[['Calibrated_pop']].sum()
             tech_list = tech_list.reset_index().sort_values('Calibrated_pop')[fill].tolist()
             if variable == 'net_benefits':
                 df.rename({'maximum_net_benefit': 'net_benefits'}, inplace=True, axis=1)
@@ -4596,7 +5422,11 @@ class OnStove(DataProcessor):
         if groupby.lower() == 'urbanrural':
             p += labs(x='Settlement')
         else:
-            p += theme(legend_position=None)
+            p += theme(legend_position='right')
+
+        if cmap is not None:
+            base_techs = [tech for tech in cmap.keys() if " and " not in str(tech)]
+            p += scale_fill_manual(values=cmap, breaks=base_techs)
 
         if quantiles:
             p = self._plot_quantiles(p, x_variable=x, y_variable='Households')
@@ -4613,101 +5443,6 @@ class OnStove(DataProcessor):
 
         return p
 
-    def plot_affordability(self, fuel: str, labels: Optional[dict[str, str]] = None, title: str = None,
-                           cmap: Optional[dict[str, str]] = 'viridis', legend_title: Optional[str] = None,
-                           ax: Optional['matplotlib.axes.Axes'] = None,
-                           bar_variable: str = 'Households',
-                           categories: list = [],
-                           colors: list = ['#51a655', '#b8ec61', '#dbec61', '#ecdd61', '#ecb661', '#ec8c61', '#f02424', 'grey', '#5a5a5a'],
-                           dpi: float = 150, save_as: Optional[str] = None, filter_allocated: bool = False,
-                           allocation_column: str = None) -> matplotlib.axes.Axes:
-        """Expands map plotting function specifically for affordability maps."""
-        variable = f'affordability_category_{fuel}'
-        original_series = self.gdf[variable].copy()
-        try:
-            working_series = original_series.copy()
-
-            if filter_allocated:
-                if allocation_column is None:
-                    if 'most_affordable_tech' in self.gdf.columns:
-                        allocation_column = 'most_affordable_tech'
-                    elif 'max_benefit_tech' in self.gdf.columns:
-                        allocation_column = 'max_benefit_tech'
-                    else:
-                        raise ValueError("Could not find allocation column. Please specify allocation_column parameter.")
-
-                # Ensure 'Not allocated' exists in categorical series before assignment
-                if pd.api.types.is_categorical_dtype(working_series) and 'Not allocated' not in working_series.cat.categories:
-                    working_series = working_series.cat.add_categories(['Not allocated'])
-
-                not_allocated_mask = self.gdf[allocation_column] != fuel
-                numeric_mask = working_series.notna() & (working_series.astype(str) != 'Not available')
-                working_series.loc[not_allocated_mask & numeric_mask] = 'Not allocated'
-
-            base_categories = list(next(iter(self.techs.values())).categories or [])
-            grad_categories = [c for c in base_categories if c not in ('Not available', 'Not allocated')]
-            categories = grad_categories + ['Not available'] + (['Not allocated'] if filter_allocated else [])
-
-            if pd.api.types.is_categorical_dtype(working_series):
-                working_series = working_series.astype('category')
-                needed = [c for c in categories if c not in working_series.cat.categories]
-                if needed:
-                    working_series = working_series.cat.add_categories(needed)
-            self.gdf[variable] = working_series
-
-            # Build color map: gradient across numeric categories; greys for statuses
-            if not colors:
-                colors = ['#51a655', '#b8ec61', '#dbec61', '#ecdd61', '#ecb661', '#ec8c61', '#f02424']
-            # filter out greys in case they were included
-            grad_base = [c for c in colors if str(c).lower() not in ['grey', '#808080', '#5a5a5a']]
-            if len(grad_base) < 2:
-                grad_base = ['#51a655', '#f02424']
-            grad_cmap = LinearSegmentedColormap.from_list('aff_grad', grad_base)
-            n_grad = max(len(grad_categories), 1)
-            grad_color_list = [to_hex(grad_cmap(v)) for v in np.linspace(0, 1, n_grad)]
-
-            cmap = {cat: col for cat, col in zip(grad_categories, grad_color_list)}
-            cmap['Not available'] = '#b0b0b0'  # lighter grey for availability status
-            if filter_allocated:
-                cmap['Not allocated'] = '#5a5a5a'  # darker grey for non-allocated
-            category_color_map = cmap
-
-            fig, ax = plt.subplots(1, 1, figsize=(10, 8))
-
-            self.plot(variable, cmap=cmap, ax=ax, title=title,
-                      figsize=(16, 9), legend=False, legend_title='Cost/Income ratio',
-                      legend_position=(-0.25, 1.05),
-                      legend_prop={'title': {'size': 10, 'weight': 'bold'}, 'size': 9},
-                      stats=False, rasterized=True, dpi=300)
-
-            counts = self.gdf.groupby(variable, observed=False)[bar_variable].sum().pipe(lambda x: x / x.sum()).sort_index()
-            counts = counts.reindex(categories).fillna(0)
-            labels = counts.index
-            values = counts.values
-            bar_colors = [category_color_map[label] for label in labels]
-
-            axins = inset_axes(ax, width="20%", height="20%", loc='lower left', borderpad=1.5)
-            bars = axins.bar(labels, values, color=bar_colors, edgecolor='black')
-            axins.set_title(f'{bar_variable} share', fontsize=8)
-            axins.set_ylim(0, 1)
-            axins.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0%}"))
-            axins.tick_params(axis='x', labelrotation=45, labelsize=7)
-            axins.tick_params(axis='y', labelsize=7)
-
-            for bar in bars:
-                yval = bar.get_height()
-                axins.text(bar.get_x() + bar.get_width()/2, yval + 0.025, f"{yval:.0%}",
-                           ha='center', fontsize=6)
-
-            if isinstance(save_as, str):
-                path = os.path.join(self.output_directory, 'Cost_income')
-                os.makedirs(path, exist_ok=True)
-                plt.savefig(os.path.join(path, save_as), dpi=dpi, bbox_inches='tight', transparent=True)
-        finally:
-            self.gdf[variable] = original_series
-
-        return ax
-    
     def to_csv(self, name: str):
         """Saves the main GeoDataFrame :attr:`gdf` as a ``.csv`` file into the :attr:`output_directory`.
 
@@ -4725,170 +5460,3 @@ class OnStove(DataProcessor):
 
         df = pd.DataFrame(pt.drop(columns='geometry'))
         df.to_csv(name, index=False)
-
-    def subset_by_country(self,
-                          country_code: Optional[str] = None,
-                          country_gdf: Optional['gpd.GeoDataFrame'] = None,
-                          country_col: str = 'country',
-                          in_place: bool = False) -> 'OnStove':
-        """
-        Return (or modify in_place) an OnStove instance filtered to the given country.
-        - country_code: value found in self.gdf[country_col]
-        - country_gdf: geopandas.GeoDataFrame providing polygon(s) to spatially select cells (no BaseGeometry import)
-        Preserves original dtypes for attributes and crops 2D rasters when possible.
-        """
-
-        if country_code is None and country_gdf is None:
-            raise ValueError("Provide country_code or country_gdf")
-
-        # build boolean mask on original gdf
-        if country_code is not None:
-            mask = self.gdf[country_col] == country_code
-        else:
-            if not isinstance(country_gdf, gpd.GeoDataFrame):
-                raise ValueError("country_gdf must be a geopandas.GeoDataFrame")
-            # dissolve to single geometry then intersect
-            geom = country_gdf.unary_union
-            mask = self.gdf.geometry.intersects(geom)
-
-        if mask.sum() == 0:
-            raise ValueError("No rows match the given country filter")
-
-        original_len = len(self.gdf)
-        mask_arr = mask.to_numpy()
-
-        target = self if in_place else copy.deepcopy(self)
-
-        # subset gdf and reset index
-        target.gdf = self.gdf.loc[mask].copy().reset_index(drop=True)
-
-        # get original full-grid shape (height, width) from base_layer if available
-        grid_shape = None
-        if hasattr(self, 'base_layer') and getattr(self, 'base_layer') is not None:
-            try:
-                # RasterLayer.meta uses width/height or data.shape
-                if hasattr(self.base_layer, 'data') and getattr(self.base_layer, 'data') is not None:
-                    grid_shape = tuple(self.base_layer.data.shape)
-                elif isinstance(self.base_layer, dict) or isinstance(self.base_layer, object):
-                    meta = getattr(self.base_layer, 'meta', None)
-                    if meta is not None and 'height' in meta and 'width' in meta:
-                        grid_shape = (meta['height'], meta['width'])
-            except Exception:
-                grid_shape = None
-
-        # compute crop window if original 'row' and 'col' columns present in original gdf and we have grid_shape
-        if {'row', 'col'}.issubset(self.gdf.columns) and grid_shape is not None:
-            sel_rows = self.gdf.loc[mask, 'row'].astype(int)
-            sel_cols = self.gdf.loc[mask, 'col'].astype(int)
-            r0, r1 = int(sel_rows.min()), int(sel_rows.max())
-            c0, c1 = int(sel_cols.min()), int(sel_cols.max())
-            crop_slice = (slice(r0, r1 + 1), slice(c0, c1 + 1))
-        else:
-            crop_slice = None
-
-        # subset other attributes preserving dtypes where possible
-        for name, val in list(self.__dict__.items()):
-            if name == 'gdf':
-                continue
-            # skip non-sized attrs
-            try:
-                ln = len(val)
-            except Exception:
-                continue
-
-            # attributes aligned to per-cell length -> subset
-            if ln == original_len:
-                # pandas Series
-                if isinstance(val, pd.Series):
-                    setattr(target, name, val.loc[mask].reset_index(drop=True))
-                # pandas DataFrame: subset rows
-                elif isinstance(val, pd.DataFrame):
-                    setattr(target, name, val.loc[mask].reset_index(drop=True))
-                # numpy arrays
-                elif isinstance(val, np.ndarray):
-                    # 1D per-cell array
-                    if val.ndim == 1 and val.size == original_len:
-                        setattr(target, name, val[mask_arr].copy())
-                    # 2D raster that matches known grid shape -> crop window if available
-                    elif val.ndim == 2 and grid_shape is not None and val.shape == grid_shape and crop_slice is not None:
-                        # crop using original grid indices (crop_slice computed from original self.gdf)
-                        setattr(target, name, val[crop_slice].copy())
-                    else:
-                        # flatten and subset -> keep 1D per-cell array
-                        try:
-                            setattr(target, name, val.ravel()[mask_arr].copy())
-                        except Exception:
-                            # fallback: try boolean indexing if possible
-                            try:
-                                setattr(target, name, val[mask_arr].copy())
-                            except Exception:
-                                pass
-                else:
-                    # try generic indexing for sequence-like objects
-                    try:
-                        new_seq = type(val)(val[i] for i, m in enumerate(mask_arr) if m)
-                        setattr(target, name, new_seq)
-                    except Exception:
-                        # leave unchanged if cannot safely subset
-                        pass
-            else:
-                # handle full-grid 2D arrays with total size == original_len (rare)
-                if isinstance(val, np.ndarray) and val.size == original_len and val.ndim != 1:
-                    try:
-                        setattr(target, name, val.ravel()[mask_arr].copy())
-                    except Exception:
-                        pass
-                # else leave attribute untouched
-
-        # Rebuild base_layer and rows/cols from the subset bounds so transform/extent match the new object.
-        bounds = target.gdf.total_bounds  # (minx, miny, maxx, maxy)
-        # robustly read cell size (allow scalar or 2-tuple)
-        try:
-            cs = getattr(self, 'cell_size', None)
-            if cs is None:
-                raise ValueError("cell_size is not set")
-
-            # normalize cell_size into two floats
-            if isinstance(cs, (int, float, np.integer, np.floating)):
-                cell_w = cell_h = float(cs)
-            else:
-                # sequence-like: handle len == 1 or >=2
-                try:
-                    length = len(cs)
-                except Exception:
-                    # fallback: try to treat as scalar
-                    cell_w = cell_h = float(cs)
-                else:
-                    if length == 0:
-                        raise ValueError("cell_size sequence is empty")
-                    if length == 1:
-                        cell_w = cell_h = float(cs[0])
-                    else:
-                        cell_w = float(cs[0])
-                        cell_h = float(cs[1])
-
-            # prefer the model helper if available
-            if hasattr(target, '_base_layer_from_bounds') and callable(target._base_layer_from_bounds):
-                target._base_layer_from_bounds(bounds, cell_height=cell_h, cell_width=cell_w)
-            else:
-                # fallback: update a minimal base_layer/meta if present
-                if hasattr(target, 'base_layer') and target.base_layer is not None:
-                    try:
-                        height, width = RasterLayer.shape_from_cell(bounds, cell_h, cell_w)
-                        transform = rasterio.transform.from_bounds(*bounds, width, height)
-                        target.base_layer.data = np.empty((height, width))
-                        target.base_layer.data[:] = np.nan
-                        meta = dict(target.base_layer.meta or {})
-                        meta.update(width=width, height=height, transform=transform, crs=target.gdf.crs)
-                        target.base_layer.meta = meta
-                    except Exception:
-                        target.base_layer = None
-        except Exception:
-            # if anything goes wrong, ensure base_layer is at least cleared so plotting regenerates extent where possible
-            if hasattr(target, 'base_layer'):
-                try:
-                    target.base_layer = None
-                except Exception:
-                    pass
-
-        return target

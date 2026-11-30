@@ -146,11 +146,8 @@ Nepal paper OnStove/TechShares.ipynb
 
 .DS_Store
 
-example/*
-!example/OnStove_notebook.ipynb
-!example/utils.py
-!example/data_templates/*
-
-onstove/tests/data/*
-!onstove/tests/data/.gitkeep
-onstove/tests/output
+*example/gis_data
+*example/MOZ
+*example/ETH
+*example/*.csv
+example/OnStove notebook no softlink.ipynb
