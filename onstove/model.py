@@ -2110,7 +2110,8 @@ class OnStove(DataProcessor):
             restriction: Optional[Union[bool, str, list[str]]] = 'positive_benefits', priority: Optional[dict[str, list[str]]] = None,
             affordability_categories: list = ['<5%', '5-15%', '15%+'], target: str = 'net_benefit', partial_access: bool = False,
             tech_groups: Optional[dict[str, list[str]]] = None, support_target: Optional[float] = None,
-            allocation_metric: Optional[str] = None, max_tech_share: Optional[dict[str, float]] = None, cost_income_direction: str = 'poor_first'):
+            allocation_metric: Optional[str] = None, max_tech_share: Optional[dict[str, float]] = None, cost_income_direction: str = 'poor_first',
+            fallback_unrestricted: bool = False):
         """Runs the model using the defined ``technologies`` as options to cook with.
 
         It loops through the ``technologies`` and calculates all costs, benefit and the net-benefit of cooking with
@@ -2276,6 +2277,7 @@ class OnStove(DataProcessor):
                 max_tech_share=max_tech_share,
                 cost_income_direction=cost_income_direction,
                 affordability_threshold=affordability_threshold,
+                fallback_unrestricted=fallback_unrestricted,
             )
         if target == 'net_benefit':
             column = 'max_benefit_tech'
@@ -2577,7 +2579,8 @@ class OnStove(DataProcessor):
                                tech_groups: Optional[dict[str, list[str]]] = None, allocation_metric: Optional[str] = None,
                                max_tech_share: Optional[dict[str, float]] = None,
                                cost_income_direction: str = 'poor_first',
-                               affordability_threshold: Optional[float] = None):
+                               affordability_threshold: Optional[float] = None,
+                               fallback_unrestricted: bool = False):
         """Extracts the technology or technology combinations producing the highest net-benefit in each cell
         while achieving user defined shares.
 
@@ -2622,6 +2625,17 @@ class OnStove(DataProcessor):
         cost_income_direction: str, default 'poor_first'
             Direction used when cost-income ratio is used for selection or ordering. Options are
             ``'poor_first'`` (idxmin, then sort high to low) or ``'wealthy_first'`` (idxmax, then sort low to high).
+        fallback_unrestricted: bool, default False
+            If True, after the main (restricted) assignment, any share key whose target population is still unmet
+            gets a second assignment pass on the unassigned cells WITHOUT any restriction (restricted values are
+            restored; cells where the technology is not accessible stay unavailable). Runs before ``'None'`` is
+            filled and before ``clear_none``. Useful when targets include polluting fuels that the restriction
+            excludes.
+
+        Notes
+        -----
+        Adds ``nan_reason_<tech>`` columns ('access' / 'restriction' / None) and an ``allocation_pass`` column
+        (1 = main restricted pass, 2 = unrestricted fallback pass, 3 = clear_none).
 
 
         See also
@@ -2688,8 +2702,26 @@ class OnStove(DataProcessor):
         restrict_masks = {}
         for col in [c for c in self.gdf if c.startswith(value_prefix)]:
             restrict_masks[col] = self._restriction_mask(col[len(value_prefix):], benefit_prefix, use_aff, threshold)
+
+        # Keep tab of WHY a value is missing per technology, before masking:
+        #   'access'      -> already NaN (technology not available in the cell, e.g. no grid / no biogas)
+        #   'restriction' -> NaN-ed by the restriction (benefits / health benefits / affordability)
+        for col, mask in restrict_masks.items():
+            tech_name = col[len(value_prefix):]
+            if tech_groups and tech_name in tech_groups:
+                continue  # group virtual columns from earlier runs
+            reason = pd.Series(None, index=self.gdf.index, dtype='object')
+            reason[mask] = 'restriction'
+            reason[self.gdf[col].isna()] = 'access'
+            self.gdf[f'nan_reason_{tech_name}'] = reason
+
+        # Unmasked copy, used by the unrestricted fallback pass.
+        has_restriction = benefit_prefix is not None or use_aff
+        premask = self.gdf[list(restrict_masks)].copy() if (fallback_unrestricted and has_restriction) else None
+
         for col, mask in restrict_masks.items():
             self.gdf.loc[mask, col] = np.nan
+        self.gdf['allocation_pass'] = None
 
         def _best_value_and_index(member_values: pd.DataFrame, pick_highest: bool) -> tuple[pd.Series, pd.Series]:
             """Return best value and winning column per row, skipping all-NaN rows."""
@@ -2839,7 +2871,193 @@ class OnStove(DataProcessor):
                     self.gdf.loc[isurban, winner_col] = winner_values
 
             return group_value_cols, group_winner_cols
-        
+
+        def _share_loop(tech_target_pop_unassigned: dict, unassigned_ids: pd.Index, region_mask: pd.Series,
+                        group_value_cols: dict, group_winner_cols: dict, i: int = 1) -> tuple[pd.Index, int]:
+            """Round-based share assignment (same logic as before, shared by global/regional shares and the
+            fallback pass): in each round every unassigned cell gets its best remaining share key, and each
+            key takes its best-ranked cells until its target population is filled."""
+            while len(tech_target_pop_unassigned) > 0:
+                cols = [group_value_cols.get(tech, f'{target}_{tech}') for tech in tech_target_pop_unassigned]
+                for tech, pop_unassigned in tech_target_pop_unassigned.items():
+                    print(f'Assigning {tech} with target population: ', f"{pop_unassigned:.2f}", f'Attempt as #{i} best technology for the target {target}.')
+                    target_pop_assign = pop_unassigned
+                    condition = self.gdf[result_tech].isna() & region_mask
+                    available_cells = self.gdf.loc[condition].copy()
+
+                    if len(available_cells) == 0:
+                        tech_target_pop_unassigned[tech] = -999
+                        print('No available cells to assign, since this is the last technology to be assigned, i.e. worst technology.\n')
+                        continue
+
+                    available_cells, _ = _assign_best_available(available_cells, cols, target_name=target)
+
+                    condition = (available_cells[result_tech] == tech)
+                    candidates = available_cells.loc[condition]
+                    if len(candidates) == 0:
+                        tech_col = group_value_cols.get(tech, f'{target}_{tech}')
+                        if available_cells[tech_col].isna().all():
+                            tech_target_pop_unassigned[tech] = -999
+                            print('No candidates to assign, since remaining cells are unavailable for this technology.\n')
+                        else:
+                            print(f'No candidates to assign as #{i} best option.\n')
+                        continue
+
+                    candidates = _sorted_candidates(candidates)
+                    candidates['cummulative_pop'] = candidates['Calibrated_pop'].cumsum()
+
+                    assigned = candidates[candidates['cummulative_pop'] <= target_pop_assign]
+                    if candidates['Calibrated_pop'].sum() > target_pop_assign:
+                        len_assigned = [len(assigned)]
+                        assigned = pd.concat([assigned, candidates.iloc[len_assigned]])
+                        print('Share completed assigned plus one cell.')
+
+                    assigned_ids = assigned.index.to_list()
+                    assigned_pop = assigned['Calibrated_pop'].sum()
+
+                    if tech in group_winner_cols:
+                        self.gdf.loc[assigned_ids, result_tech] = assigned[group_winner_cols[tech]].values
+                    else:
+                        self.gdf.loc[assigned_ids, result_tech] = tech
+
+                    self.gdf.loc[assigned_ids, result_value] = assigned[result_value]
+                    self.gdf.loc[assigned_ids, 'technology_option'] = i
+                    unassigned_ids = unassigned_ids[~unassigned_ids.isin(assigned_ids)]
+                    tech_target_pop_unassigned[tech] -= assigned_pop
+                    print(f'Assigned population to {tech}: ', f"{assigned_pop:.2f}", 'Remaining population: ', f"{tech_target_pop_unassigned[tech]:.2f}\n")
+
+                tech_target_pop_unassigned = {k: v for k, v in tech_target_pop_unassigned.items() if v > 0}
+                i += 1
+            return unassigned_ids, i
+
+        def _remaining_targets(tech_target_pop: dict, region_mask: pd.Series) -> dict:
+            """Unmet target population per share key after pass 1 (groups count all their member techs).
+            Only used to decide what goes into the fallback pass, and how much."""
+            assigned = self.gdf.loc[region_mask & self.gdf[result_tech].notna()]
+            remaining = {}
+            for key, target_pop in tech_target_pop.items():
+                members = tech_groups[key] if (tech_groups and key in tech_groups) else [key]
+                pop = assigned.loc[assigned[result_tech].isin(members), 'Calibrated_pop'].sum()
+                if target_pop - pop > 0:
+                    remaining[key] = target_pop - pop
+            return remaining
+
+        def _fallback_pass(tech_target_pop: dict, unassigned_ids: pd.Index, region_mask: pd.Series, i: int,
+                           isurban: Optional[pd.Series] = None) -> tuple[pd.Index, int]:
+            """Pass 1 bookkeeping, then (if enabled) an unrestricted pass 2 for share keys with unmet targets."""
+            pass1 = region_mask & self.gdf[result_tech].notna() & self.gdf['allocation_pass'].isna()
+            self.gdf.loc[pass1, 'allocation_pass'] = 1
+            if premask is None or len(unassigned_ids) == 0:
+                return unassigned_ids, i
+            remaining = _remaining_targets(tech_target_pop, region_mask)
+            if not remaining:
+                return unassigned_ids, i
+
+            print(f'\nUnrestricted fallback pass for unmet targets: '
+                  + ', '.join(f'{k}: {v:.0f}' for k, v in remaining.items()) + '\n')
+            open_rows = region_mask & self.gdf[result_tech].isna()
+            # Restore restricted values on open cells (access-NaNs are NaN in premask too, so they stay NaN).
+            self.gdf.loc[open_rows, premask.columns] = premask.loc[open_rows]
+            gv, gw = _build_group_virtual_columns(tech_target_pop, isurban=isurban)
+            unassigned_ids, i = _share_loop(remaining, unassigned_ids, region_mask, gv, gw, i)
+
+            pass2 = region_mask & self.gdf[result_tech].notna() & self.gdf['allocation_pass'].isna()
+            self.gdf.loc[pass2, 'allocation_pass'] = 2
+            print(f'Fallback pass assigned {self.gdf.loc[pass2, "Calibrated_pop"].sum():.0f} people.')
+            # Re-apply the restriction so downstream steps (clear_none, caps) see the same masked columns.
+            for col, mask in restrict_masks.items():
+                self.gdf.loc[mask & region_mask, col] = np.nan
+            _build_group_virtual_columns(tech_target_pop, isurban=isurban)
+            return unassigned_ids, i
+
+        def _reserve_blocked(tech_target_pop: dict, region_mask: pd.Series, isurban: Optional[pd.Series] = None) -> dict:
+            """Reservation step (before pass 1, only when ``fallback_unrestricted``).
+
+            Share keys that have a target and that the restriction blocks in EVERY cell of the region (e.g.
+            traditional biomass under ``positive_health_benefits``) can only be met in the fallback. If pass 1 ran
+            first it would use up the best-ranked cells for the clean techs, leaving the fallback with arbitrary
+            leftovers (in RWA, all urban). So these keys are placed first, unrestricted, in the lowest-income cells
+            (ascending income until their summed target population is covered). Only cells where the technology is
+            blocked by the restriction qualify, never cells without access (nan_reason 'access'). Pass 1 then runs on
+            the remaining cells with the restriction as usual. With global shares ``region_mask`` is every cell (so
+            the poorest cells nationwide); with urban/rural shares it is the area being allocated.
+            Only keys that lost cells to the restriction are considered. For them, a throwaway restricted pass 1 is
+            simulated (and discarded) to measure how much of each target pass 1 would really place; only that
+            shortfall is reserved. Shortfalls of different keys add up (one technology per cell). Any remaining
+            shortfall after the real pass 1 still goes to the fallback pass.
+            Returns {share key: population placed in the reservation}."""
+            if premask is None:
+                return {}
+
+            def _member_cols(key):
+                members = tech_groups[key] if (tech_groups and key in tech_groups) else [key]
+                return [f'{target}_{m}' for m in members if f'{target}_{m}' in premask.columns]
+
+            free = region_mask & self.gdf[result_tech].isna() & (self.gdf['Calibrated_pop'] > 0)
+
+            def _members(key):
+                return tech_groups[key] if (tech_groups and key in tech_groups) else [key]
+
+            # Keys the restriction actually removed cells from (values exist before masking, fewer after).
+            # Keys that are short only because of access (no cells) are never reserved.
+            affected = []
+            for key in tech_target_pop:
+                cols = _member_cols(key)
+                if not cols or tech_target_pop[key] <= 0:
+                    continue
+                pop_before = self.gdf.loc[free & premask[cols].notna().any(axis=1), 'Calibrated_pop'].sum()
+                pop_after = self.gdf.loc[free & self.gdf[cols].notna().any(axis=1), 'Calibrated_pop'].sum()
+                if pop_before > pop_after:
+                    affected.append(key)
+            if not affected:
+                return {}
+
+            # Throwaway pass 1: run the restricted share loop once to see how much of each target it really
+            # places (keys compete for cells, so static capacity overstates it), then discard the result.
+            import contextlib, io
+            state_cols = [result_tech, result_value, 'technology_option']
+            snapshot = self.gdf[state_cols].copy()
+            gv0, gw0 = _build_group_virtual_columns(tech_target_pop, isurban=isurban)
+            with contextlib.redirect_stdout(io.StringIO()):
+                _share_loop(dict(tech_target_pop), self.gdf.index[region_mask], region_mask, gv0, gw0, i=1)
+            simulated = {key: self.gdf.loc[region_mask & self.gdf[result_tech].isin(_members(key)),
+                                           'Calibrated_pop'].sum() for key in affected}
+            self.gdf[state_cols] = snapshot
+
+            restricted_amount = {key: tech_target_pop[key] - simulated[key] for key in affected
+                                 if tech_target_pop[key] - simulated[key] > 0}
+            if not restricted_amount:
+                return {}
+
+            need = sum(restricted_amount.values())
+            allowed_cols = sorted({c for k in restricted_amount for c in _member_cols(k)})
+            income_col = 'income' if 'income' in self.gdf.columns else 'absolute_wealth_household'
+            candidates = free & premask[allowed_cols].notna().any(axis=1)
+            ordered = self.gdf.loc[candidates].sort_values(income_col, ascending=True)
+            n_cells = int((ordered['Calibrated_pop'].cumsum() < need).sum()) + 1  # plus the cell that completes it
+            pool_mask = pd.Series(False, index=self.gdf.index)
+            pool_mask.loc[ordered.index[:n_cells]] = True
+
+            print(f'\nReserving the lowest-income cells for the restricted part of the targets: '
+                  + ', '.join(f'{k}: {v:.0f}' for k, v in restricted_amount.items())
+                  + f' ({int(pool_mask.sum())} cells, ordered by {income_col}, ascending).\n')
+            self.gdf.loc[pool_mask, allowed_cols] = premask.loc[pool_mask, allowed_cols]
+            gv, gw = _build_group_virtual_columns(tech_target_pop, isurban=isurban)
+            _share_loop(dict(restricted_amount), self.gdf.index[pool_mask], pool_mask, gv, gw, i=1)
+
+            reserved = pool_mask & self.gdf[result_tech].notna()
+            self.gdf.loc[reserved, 'allocation_pass'] = 2
+            for col, mask in restrict_masks.items():
+                self.gdf.loc[mask & pool_mask, col] = np.nan
+            _build_group_virtual_columns(tech_target_pop, isurban=isurban)
+
+            placed = {}
+            for key in restricted_amount:
+                members = tech_groups[key] if (tech_groups and key in tech_groups) else [key]
+                placed[key] = self.gdf.loc[reserved & self.gdf[result_tech].isin(members), 'Calibrated_pop'].sum()
+            print('Reservation placed: ' + ', '.join(f'{k}: {v:.0f}' for k, v in placed.items()))
+            return placed
+
         if is_global_share(techs):
             techs_shares = dict(sorted(techs.items(), key=lambda item: item[1], reverse=True)) # type: ignore
             total_pop = self.gdf['Calibrated_pop'].sum()
@@ -2857,6 +3075,13 @@ class OnStove(DataProcessor):
             )
 
             tech_target_pop_unassigned = tech_target_pop.copy()
+
+            placed = _reserve_blocked(tech_target_pop, pd.Series(True, index=self.gdf.index))
+            if placed:
+                unassigned_ids = unassigned_ids[self.gdf.loc[unassigned_ids, result_tech].isna()]
+                for k, v in placed.items():
+                    tech_target_pop_unassigned[k] -= v
+                tech_target_pop_unassigned = {k: v for k, v in tech_target_pop_unassigned.items() if v > 0}
 
             priority_order = []
             if priority:
@@ -2926,61 +3151,10 @@ class OnStove(DataProcessor):
 
                 tech_target_pop_unassigned = {k: v for k, v in tech_target_pop_unassigned.items() if v > 0}
 
-            i = 1
-            while len(tech_target_pop_unassigned) > 0:
-                cols = [group_value_cols.get(tech, f'{target}_{tech}') for tech in tech_target_pop_unassigned]
-                for tech, pop_unassigned in tech_target_pop_unassigned.items():
-                    print(f'Assigning {tech} with target population: ', f"{pop_unassigned:.2f}", f'Attempt as #{i} best technology for the target {target}.')
-                    target_pop_assign = pop_unassigned
-                    condition = self.gdf[result_tech].isna()
-                    available_cells = self.gdf.loc[condition].copy()
-
-                    if len(available_cells) == 0:
-                        tech_target_pop_unassigned[tech] = -999
-                        print('No available cells to assign, since this is the last technology to be assigned, i.e. worst technology.\n')
-                        continue
-
-                    available_cells, _ = _assign_best_available(
-                        available_cells,
-                        cols,
-                        target_name=target
-                    )
-
-                    condition = (available_cells[result_tech] == tech)
-                    candidates = available_cells.loc[condition]
-                    if len(candidates) == 0:
-                        if available_cells[f'{target}_{tech}'].isna().all():
-                            tech_target_pop_unassigned[tech] = -999
-                            print('No candidates to assign, since remaining cells are unavailable for this technology.\n')
-                        else:
-                            print(f'No candidates to assign as #{i} best option.\n')
-                        continue
-
-                    candidates = _sorted_candidates(candidates)
-                    candidates['cummulative_pop'] = candidates['Calibrated_pop'].cumsum()
-
-                    assigned = candidates[candidates['cummulative_pop'] <= target_pop_assign]
-                    if candidates['Calibrated_pop'].sum() > target_pop_assign:
-                        len_assigned = [len(assigned)]
-                        assigned = pd.concat([assigned, candidates.iloc[len_assigned]])
-                        print('Share completed assigned plus one cell.')
-
-                    assigned_ids = assigned.index.to_list()
-                    assigned_pop = assigned['Calibrated_pop'].sum()
-
-                    if tech in group_winner_cols:
-                        self.gdf.loc[assigned_ids, result_tech] = assigned[group_winner_cols[tech]].values
-                    else:
-                        self.gdf.loc[assigned_ids, result_tech] = tech
-
-                    self.gdf.loc[assigned_ids, result_value] = assigned[result_value]
-                    self.gdf.loc[assigned_ids, 'technology_option'] = i
-                    unassigned_ids = unassigned_ids[~unassigned_ids.isin(assigned_ids)]
-                    tech_target_pop_unassigned[tech] -= assigned_pop
-                    print(f'Assigned population to {tech}: ', f"{assigned_pop:.2f}", 'Remaining population: ', f"{tech_target_pop_unassigned[tech]:.2f}\n")
-
-                tech_target_pop_unassigned = {k: v for k, v in tech_target_pop_unassigned.items() if v > 0}
-                i += 1
+            all_rows = pd.Series(True, index=self.gdf.index)
+            unassigned_ids, i = _share_loop(tech_target_pop_unassigned, unassigned_ids, all_rows,
+                                            group_value_cols, group_winner_cols, i=1)
+            unassigned_ids, i = _fallback_pass(tech_target_pop, unassigned_ids, all_rows, i)
 
             print('Shares after assignment attempt.', self.gdf.groupby(result_tech)['Calibrated_pop'].sum() / self.gdf['Calibrated_pop'].sum())
 
@@ -3016,6 +3190,13 @@ class OnStove(DataProcessor):
                 )
 
                 tech_target_pop_unassigned = tech_target_pop.copy()
+
+                placed = _reserve_blocked(tech_target_pop, isurban, isurban=isurban)
+                if placed:
+                    unassigned_ids = unassigned_ids[self.gdf.loc[unassigned_ids, result_tech].isna()]
+                    for k, v in placed.items():
+                        tech_target_pop_unassigned[k] -= v
+                    tech_target_pop_unassigned = {k: v for k, v in tech_target_pop_unassigned.items() if v > 0}
 
                 priority_order = []
                 if priority and region in priority:
@@ -3085,59 +3266,9 @@ class OnStove(DataProcessor):
 
                     tech_target_pop_unassigned = {k: v for k, v in tech_target_pop_unassigned.items() if v > 0}
                     
-                i = 1
-                while len(tech_target_pop_unassigned) > 0:
-                    cols = [group_value_cols.get(tech, f'{target}_{tech}') for tech in tech_target_pop_unassigned]
-                    for tech, pop_unassigned in tech_target_pop_unassigned.items():
-                        print(f'Assigning {tech} with target population: ', f"{pop_unassigned:.2f}", f'Attempt as #{i} best technology for the target {target}.')
-                        target_pop_assign = pop_unassigned
-
-                        condition = self.gdf.loc[isurban, result_tech].isna()
-                        available_cells = self.gdf.loc[condition & isurban].copy() # Selects the cells that are available to be assigned a technology.
-                        if len(available_cells) == 0:
-                            tech_target_pop_unassigned[tech] = -999
-                            print('No available cells to assign, since this the last technology to be assigned, i.e. worst technology.\n')
-                            continue
-
-                        available_cells, _ = _assign_best_available(
-                            available_cells,
-                            cols,
-                            target_name=target
-                        )
-
-                        condition = (available_cells[result_tech] == tech)
-                        candidates = available_cells.loc[condition]
-                        if len(candidates) == 0:
-                            if available_cells[f'{target}_{tech}'].isna().all():
-                                tech_target_pop_unassigned[tech] = -999
-                                print('No candidates to assign, since remaining cells are unavailable for this technology.\n')
-                                continue
-                            else:
-                                print(f'No candidates to assign as #{i} best option.\n')
-                                continue
-                        candidates = _sorted_candidates(candidates)
-                        candidates['cummulative_pop'] = candidates['Calibrated_pop'].cumsum()
-
-                        assigned = candidates[candidates['cummulative_pop'] <= target_pop_assign] # Selects the candidates that are below the target population.
-                        if candidates['Calibrated_pop'].sum() > target_pop_assign:
-                            len_assigned = [len(assigned)]
-                            assigned = pd.concat([assigned, candidates.iloc[len_assigned]])
-                            print('Share completed assigned plus one cell.')
-                        assigned_ids = assigned.index.to_list() # Gets the ids of the assigned candidates.
-                        assigned_pop = assigned['Calibrated_pop'].sum() # Gets the population of the assigned candidates.
-
-                        if tech in group_winner_cols:
-                            self.gdf.loc[assigned_ids, result_tech] = assigned[group_winner_cols[tech]].values
-                        else:
-                            self.gdf.loc[assigned_ids, result_tech] = tech # Assigns the technology to the assigned candidates.
-                        self.gdf.loc[assigned_ids, result_value] = assigned[result_value] # Assigns the maximum net benefit to the assigned candidates.
-                        self.gdf.loc[assigned_ids, 'technology_option'] = i
-                        unassigned_ids = unassigned_ids[~unassigned_ids.isin(assigned_ids)] # Updates the unassigned ids.
-                        tech_target_pop_unassigned[tech] -= assigned_pop # Updates the target population of the technology.
-                        print(f'Assigned population to {tech}: ', f"{assigned_pop:.2f}", 'Remaining population: ', f"{tech_target_pop_unassigned[tech]:.2f}\n")
-
-                    tech_target_pop_unassigned = {k: v for k, v in tech_target_pop_unassigned.items() if v > 0}
-                    i += 1
+                unassigned_ids, i = _share_loop(tech_target_pop_unassigned, unassigned_ids, isurban,
+                                                group_value_cols, group_winner_cols, i=1)
+                unassigned_ids, i = _fallback_pass(tech_target_pop, unassigned_ids, isurban, i, isurban=isurban)
 
             print(f'Shares after assignment attempt for {region} areas.', self.gdf.loc[isurban].groupby(result_tech)['Calibrated_pop'].sum() / self.gdf.loc[isurban, 'Calibrated_pop'].sum())
 
@@ -3174,7 +3305,9 @@ class OnStove(DataProcessor):
             self.gdf.loc[assigned_ids, result_tech] = are_none[result_tech].values
             self.gdf.loc[assigned_ids, result_value] = are_none[result_value].values
             self.gdf.loc[assigned_ids, 'technology_option'] = i
-            final_shares = (self.gdf.groupby(result_tech)['Calibrated_pop'].sum() / self.gdf['Calibrated_pop'].sum()).round(6)
+            cleared = self.gdf.index.isin(assigned_ids) & self.gdf[result_tech].notna() & (self.gdf[result_tech] != 'None')
+            self.gdf.loc[cleared, 'allocation_pass'] = 3
+            final_shares =(self.gdf.groupby(result_tech)['Calibrated_pop'].sum() / self.gdf['Calibrated_pop'].sum()).round(6)
             print('Final shares after clearing None assignments ', final_shares)
 
         # Enforce optional upper bounds as the final step so they remain hard end caps.
@@ -3546,7 +3679,9 @@ class OnStove(DataProcessor):
         pareto_weight: float, default 0.32
             Weight factor for the Pareto distribution to combine it with the lognormal distribution.
         gdp_data: Optional str
-            Path to a raster with GDP per capita data. Used for scaling the final income obtained if available.
+            Path to a raster with GDP per capita data. Used only for ranking cells: cells are sorted by the
+            mean of the min-max normalised GDP per capita and relative wealth. Cells without a valid GDP pixel
+            get an inverse-distance-weighted value from the nearest valid cells.
 
         """
 
@@ -3578,7 +3713,44 @@ class OnStove(DataProcessor):
 
             #Calculating AWE
 
-            self.gdf = self.gdf.sort_values(by=['relative_wealth'], ascending=True)
+            # Ranking. If a GDP per capita raster is given it is used ONLY to rank cells:
+            # rank index = mean of the min-max normalised GDP pc and relative wealth.
+            if gdp_data:
+                # Same pattern as the RWI raster in extract_wealth_index: align to the base grid,
+                # then read with nodata filled from the surrounding valid pixels.
+                gdp_layer = RasterLayer('Demographics', 'GDP_pc', path=gdp_data, resample='average')
+                gdp_layer.align(self.base_layer.path)
+                gdp_layer.data = gdp_layer.data.astype(float)
+                gdp_layer.data[gdp_layer.data == gdp_layer.meta.get('nodata')] = np.nan
+                gdp_layer.data[gdp_layer.data <= 0] = np.nan  # non-positive GDP pc treated as missing
+                gdp_layer.meta['nodata'] = np.nan
+                if np.isnan(gdp_layer.data).all():
+                    raise ValueError(f"No valid GDP per capita pixels in {gdp_data} for the study area.")
+                # Pass 1: inverse-distance interpolation (rasterio fillnodata, 100-pixel search radius).
+                gdp_local = pd.Series(
+                    self.raster_to_dataframe(gdp_layer, method='read', fill_nodata_method='interpolate',
+                                             fill_default_value=np.nan), index=self.gdf.index)
+                # Pass 2: cells beyond that radius take the nearest valid value, so no cell is left NaN/0.
+                beyond = gdp_local.isna()
+                if beyond.any():
+                    nearest = self.raster_to_dataframe(gdp_layer, method='read', fill_nodata_method='nearest')
+                    gdp_local[beyond] = np.asarray(nearest)[beyond.to_numpy()]
+                print(f"GDP raster: {int(beyond.sum())} cells filled by nearest value beyond the IDW radius.")
+                self.gdf['gdp_pc_local'] = gdp_local
+
+                def _minmax(s):
+                    s = s.astype(float)
+                    rng = s.max() - s.min()
+                    return (s - s.min()) / rng if rng > 0 else s * 0.0
+
+                rwi_norm = _minmax(self.gdf['relative_wealth'])
+                gdp_norm = _minmax(self.gdf['gdp_pc_local'])
+                self.gdf['wealth_rank_index'] = pd.concat([rwi_norm, gdp_norm], axis=1).mean(axis=1, skipna=True)
+                rank_col = 'wealth_rank_index'
+            else:
+                rank_col = 'relative_wealth'
+
+            self.gdf = self.gdf.sort_values(by=[rank_col], ascending=True)
 
             # Population weighted assignation of income
             # Quantile sampled is created as a fraction of total population
@@ -3602,43 +3774,6 @@ class OnStove(DataProcessor):
             w_pareto = pareto_weight
             w_lognorm = 1 - w_pareto
             absolute_wealth_percap = (wealth_lognorm ** w_lognorm) * (wealth_pareto ** w_pareto)
-
-            if gdp_data:
-                with rasterio.open(gdp_data) as src:
-                    gdf_for_sampling = self.gdf[['geometry']].copy()
-                    if gdf_for_sampling.crs != src.crs:
-                        gdf_for_sampling = gdf_for_sampling.to_crs(src.crs)
-                    coords = [(geom.x, geom.y) for geom in gdf_for_sampling['geometry']]
-                    gdp_local = np.array([val[0] for val in src.sample(coords)], dtype=float)
-
-                # Fallback for nodata/invalid GDP samples: keep national GDP scaling for those cells.
-                invalid = (~np.isfinite(gdp_local)) | (gdp_local <= 0)
-                if np.any(invalid):
-                    gdp_local[invalid] = gdp_pc
-
-                # Local multiplier relative to national GDP per capita
-                scale = gdp_local / gdp_pc
-
-                # Apply local scaling
-                absolute_wealth_scaled = absolute_wealth_percap * scale
-
-                # Population-weighted renormalization: enforce national mean == gdp_pc
-                if 'Calibrated_pop' in self.gdf.columns:
-                    pop = self.gdf['Calibrated_pop'].to_numpy(dtype=float)
-                    pop_sum = np.nansum(pop)
-                    if pop_sum > 0:
-                        mean_scaled = np.nansum(absolute_wealth_scaled * pop) / pop_sum
-                    else:
-                        mean_scaled = np.nanmean(absolute_wealth_scaled)
-                else:
-                    mean_scaled = np.nanmean(absolute_wealth_scaled)
-
-                if np.isfinite(mean_scaled) and mean_scaled != 0:
-                    k = gdp_pc / mean_scaled
-                else:
-                    k = 1.0
-
-                absolute_wealth_percap = absolute_wealth_scaled * k
 
             self.gdf['absolute_wealth_percap'] = absolute_wealth_percap
 

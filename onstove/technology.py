@@ -2573,13 +2573,16 @@ class Biogas(Technology):
 
         """
 
+        # Livestock layers are densities (head/km2). Convert once, here, to heads per cell
+        # by multiplying with the cell area (km2) of the model grid (~1 km2).
+        cell_area_km2 = (model.cell_size[0] * model.cell_size[1]) / 1e6
         # Treat missing livestock raster values as zero to avoid full-column NaN propagation.
-        cattle = model.gdf["Cattles"].fillna(0)
-        buffalo = model.gdf["Buffaloes"].fillna(0)
-        sheep = model.gdf["Sheeps"].fillna(0)
-        goats = model.gdf["Goats"].fillna(0)
-        pigs = model.gdf["Pigs"].fillna(0)
-        poultry = model.gdf["Poultry"].fillna(0)
+        cattle = model.gdf["Cattles"].fillna(0) * cell_area_km2
+        buffalo = model.gdf["Buffaloes"].fillna(0) * cell_area_km2
+        sheep = model.gdf["Sheeps"].fillna(0) * cell_area_km2
+        goats = model.gdf["Goats"].fillna(0) * cell_area_km2
+        pigs = model.gdf["Pigs"].fillna(0) * cell_area_km2
+        poultry = model.gdf["Poultry"].fillna(0) * cell_area_km2
 
         from_cattle = cattle * 12 * 0.15 * 0.8 * 305
         from_buffalo = buffalo * 14 * 0.2 * 0.75 * 305
