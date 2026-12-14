@@ -2513,6 +2513,9 @@ class Biogas(Technology):
     def required_energy_hh(self, model: 'onstove.OnStove'):
         """Determines the required annual energy needed for cooking taking into account the stove efficiency.
 
+        The digester efficiency is not applied here: it is already applied on the supply side in
+        :meth:`available_biogas`, so dividing by it here would count it twice.
+
         Parameters
         ----------
         model: OnStove model
@@ -2521,11 +2524,11 @@ class Biogas(Technology):
 
         Returns
         -------
-        Required annual energy needed for cooking
+        Required annual energy needed for cooking (biogas energy consumed by the stove, MJ/yr)
         """
 
         self.required_energy(model)
-        return self.energy / self.digester_eff
+        return self.energy
 
     def get_collection_time(self, model: 'onstove.OnStove'):
         """Calculates the daily time of collection based on friction (hour/meter), the available biogas energy from

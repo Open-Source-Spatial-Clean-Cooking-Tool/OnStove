@@ -364,6 +364,8 @@ def test_required_energy_hh(model_object):
     required_energy = model_object.biogas.required_energy_hh(model=model_object)
     assert required_energy is not None
     assert required_energy > 0
+    # Digester efficiency is applied on the supply side only (available_biogas), not here
+    assert required_energy == model_object.biogas.energy
 
 
 def test_get_collection_time(model_object):
